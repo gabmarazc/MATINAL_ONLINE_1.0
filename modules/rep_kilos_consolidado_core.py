@@ -208,7 +208,7 @@ def render_fragmento_interactivo_kilos_consolidado_core(
     with mcol4:
         st.markdown(
             tarjeta_metrica_html(
-                "📊 Neto Operativo",
+                "📊 Acum Kilos",
                 f"{total_neto_operativo:,.1f} kg",
                 "#3b82f6",
                 "39px",
@@ -223,7 +223,7 @@ def render_fragmento_interactivo_kilos_consolidado_core(
     with mcol5:
         st.markdown(
             tarjeta_metrica_html(
-                "📈 % Avance", f"{pct_avance:,.2f}%", "#3b82f6", "39px", "21px"
+                "📈 Cump_Real", f"{pct_avance:,.2f}%", "#3b82f6", "39px", "21px"
             ),
             unsafe_allow_html=True,
         )
@@ -233,7 +233,7 @@ def render_fragmento_interactivo_kilos_consolidado_core(
     with tcol1:
         st.markdown(
             tarjeta_metrica_html(
-                "🎯 Objetivo del Mes",
+                "🎯 Objetivo",
                 f"{total_objetivo_mes:,.1f} kg",
                 "#3b82f6",
                 "39px",
@@ -276,24 +276,18 @@ def render_fragmento_interactivo_kilos_consolidado_core(
     columnas_ordenadas = [
         "CodVendedor",
         "Nombre",
-        "SUP",
         "SEGMENTO",
         "Objetivo Mes Corriente",
         "Arrastre",
         "Actual",
-        "Ultima_Vta",
-        "Penultima_Vta",
-        "OPERATIVO",
         "Ajuste_Por_Reemp",
+        "OPERATIVO",
         "Tendencia_Total_Kg",
         "Cumplimiento_Proyectado_Pct",
         "Promedio_Diario",
         "Media_Necesaria_Diaria",
-        "Días Pasados",
-        "Rutas",
-        "Ajuste_Entrega",
-        "Rutas_Ajustadas",
-        "Días Restantes",
+        "Ultima_Vta",
+        "Penultima_Vta",
     ]
 
     for col in columnas_ordenadas:
@@ -326,6 +320,36 @@ def render_fragmento_interactivo_kilos_consolidado_core(
         rep_display["Cumplimiento_Proyectado_Pct"] = rep_display[
             "Cumplimiento_Proyectado_Pct"
         ].apply(lambda x: f"{x:,.2f}%" if pd.notna(x) else "0.00%")
+    if (
+        "OPERATIVO" in rep_filtrado.columns
+        and "Objetivo Mes Corriente" in rep_filtrado.columns
+    ):
+        objetivo = pd.to_numeric(
+            rep_filtrado["Objetivo Mes Corriente"], errors="coerce"
+        )
+        operativo = pd.to_numeric(rep_filtrado["OPERATIVO"], errors="coerce")
+        rep_display.insert(
+            rep_display.columns.get_loc("OPERATIVO") + 1,
+            "Cump_Real",
+            np.where(objetivo > 0, operativo / objetivo * 100.0, 0.0),
+        )
+        rep_display["Cump_Real"] = rep_display["Cump_Real"].apply(
+            lambda x: f"{x:,.2f}%" if pd.notna(x) else "0.00%"
+        )
+
+    rep_display = rep_display.rename(
+        columns={
+            "Objetivo Mes Corriente": "Objetivo",
+            "Ajuste_Por_Reemp": "Aus_Reemp",
+            "OPERATIVO": "Acum_Kg",
+            "Tendencia_Total_Kg": "Tend_Kg",
+            "Cumplimiento_Proyectado_Pct": "Tend_Pct",
+            "Promedio_Diario": "Media_Diaria",
+            "Media_Necesaria_Diaria": "Media_Nec",
+            "Ultima_Vta": "Ult_Vta",
+            "Penultima_Vta": "Penult_Vta",
+        }
+    )
 
     if not rep_display.empty:
         st.dataframe(rep_display, width="stretch", hide_index=True)
