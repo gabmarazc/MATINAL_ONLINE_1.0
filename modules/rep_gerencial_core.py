@@ -10,6 +10,7 @@ from modules import database as db
 from modules.business_rules.business_rules_gerencial import obtener_motor_gerencial
 from modules.business_rules.business_rules_tp import generar_business_rules_tp
 from modules.rep_ccc_core import obtener_matriz_ccc_comercial
+from modules.snapshot_matinal import registrar_resultados
 
 
 # ==========================================================
@@ -718,8 +719,23 @@ def _render_pestana_kilos(df_kilos: pd.DataFrame):
 
     _render_tarjetas_una_linea(registros, renderizar)
 
+    snapshot_payload = {
+        "kpis": {
+            "KILOS · Objetivo Total": f"{objetivo:,.1f} kg",
+            "KILOS · Operativo Total": f"{operativo:,.1f} kg",
+            "KILOS · Tendencia Total": f"{tendencia:,.1f} kg",
+            "KILOS · Cumplimiento Proyectado": f"{cumplimiento:,.2f}%",
+            "KILOS · Kilos Futuro Disponibles": f"{kilos_futuro:,.1f} kg",
+            "KILOS · Pendiente vs Operativo": f"{kilos_pendientes:,.1f} kg",
+            "KILOS · Futuro Necesario": f"{kilos_necesarios:,.1f} kg",
+            "KILOS · Gap después de Futuro": f"{gap_post_futuro:,.1f} kg",
+        },
+        "tablas": {"Gerencial · Resumen Kilos por segmento": segmentos},
+    }
+
     with st.expander("Ver detalle completo de Kilos", expanded=False):
         st.dataframe(df_filtrado, width="stretch", hide_index=True)
+    return snapshot_payload
 
 
 def _render_pestana_gross(df_gross: pd.DataFrame):
@@ -811,8 +827,23 @@ def _render_pestana_gross(df_gross: pd.DataFrame):
 
     _render_tarjetas_una_linea(registros, renderizar)
 
+    snapshot_payload = {
+        "kpis": {
+            "GROSS · Objetivo Gross": f"${objetivo:,.0f}",
+            "GROSS · Gross Operativo": f"${operativo:,.0f}",
+            "GROSS · Gross Proyectado": f"${proyectado:,.0f}",
+            "GROSS · Cumplimiento Proyectado": f"{cumplimiento:,.2f}%",
+            "GROSS · Gross Futuro Disponible": f"${gross_futuro:,.0f}",
+            "GROSS · Pendiente vs Operativo": f"${gross_pendiente:,.0f}",
+            "GROSS · Futuro Necesario": f"${gross_necesario:,.0f}",
+            "GROSS · Gap después de Futuro": f"${gross_gap_post:,.0f}",
+        },
+        "tablas": {"Gerencial · Resumen Gross por segmento": segmentos},
+    }
+
     with st.expander("Ver detalle completo de Gross", expanded=False):
         st.dataframe(df_filtrado, width="stretch", hide_index=True)
+    return snapshot_payload
 
 
 def _render_pestana_ccc(df_ccc: pd.DataFrame):
@@ -851,6 +882,15 @@ def _render_pestana_ccc(df_ccc: pd.DataFrame):
     )
     with st.expander("Ver detalle completo de CCC", expanded=False):
         st.dataframe(df_filtrado, width="stretch", hide_index=True)
+    return {
+        "kpis": {
+            "CCC · Cartera Neta Total": f"{cartera:,.0f}",
+            "CCC · CCC Actual": f"{actual:,.0f}",
+            "CCC · Objetivo Compañía": f"{objetivo:,.0f}",
+            "CCC · % Cumplimiento": f"{cumplimiento:,.2f}%",
+        },
+        "tablas": {},
+    }
 
 
 def _render_pestana_mn(df_mn: pd.DataFrame):
@@ -884,6 +924,14 @@ def _render_pestana_mn(df_mn: pd.DataFrame):
 
     with st.expander("Ver detalle completo de MiNegocio", expanded=False):
         st.dataframe(df_filtrado, width="stretch", hide_index=True)
+    return {
+        "kpis": {
+            "MI NEGOCIO · Ventas Totales": f"${ventas:,.0f}",
+            "MI NEGOCIO · Ventas MiNegocio": f"${ventas_mn:,.0f}",
+            "MI NEGOCIO · Participación": f"{participacion:,.2f}%",
+        },
+        "tablas": {},
+    }
 
 
 def _render_pestana_tp(df_tp: pd.DataFrame):
@@ -949,6 +997,15 @@ def _render_pestana_tp(df_tp: pd.DataFrame):
         }
     )
     st.dataframe(detalle, width="stretch", hide_index=True)
+    return {
+        "kpis": {
+            "TP · TP Actual": f"{actual:,.0f}",
+            "TP · Objetivo Compañía PepsiCo": f"{objetivo:,.0f}",
+            "TP · % Cumplimiento": f"{cumplimiento:,.2f}%",
+            "TP · Gap vs PepsiCo": f"{gap:,.0f}",
+        },
+        "tablas": {"Gerencial · Cumplimiento TP por taxonomía": detalle},
+    }
 
 
 # ==========================================================
@@ -988,19 +1045,41 @@ def render_fragmento_gerencial_core(
     )
 
     with tab_k:
-        _render_pestana_kilos(motor.get("kilos", pd.DataFrame()))
+        snap_k = _render_pestana_kilos(motor.get("kilos", pd.DataFrame()))
 
     with tab_g:
-        _render_pestana_gross(motor.get("gross", pd.DataFrame()))
+        snap_g = _render_pestana_gross(motor.get("gross", pd.DataFrame()))
 
     with tab_c:
-        _render_pestana_ccc(motor.get("ccc", pd.DataFrame()))
+        snap_c = _render_pestana_ccc(motor.get("ccc", pd.DataFrame()))
 
     with tab_m:
-        _render_pestana_mn(motor.get("mn", pd.DataFrame()))
+        snap_m = _render_pestana_mn(motor.get("mn", pd.DataFrame()))
 
     with tab_tp:
-        _render_pestana_tp(motor.get("tp", pd.DataFrame()))
+        snap_tp = _render_pestana_tp(motor.get("tp", pd.DataFrame()))
+
+    payloads = [snap_k, snap_g, snap_c, snap_m, snap_tp]
+    kpis_snapshot = {}
+    tablas_snapshot = {}
+    for payload in payloads:
+        if not isinstance(payload, dict):
+            continue
+        kpis_snapshot.update(payload.get("kpis", {}))
+        tablas_snapshot.update(payload.get("tablas", {}))
+
+    if kpis_snapshot or tablas_snapshot:
+        registrar_resultados(
+            "GERENCIAL",
+            "GERENCIAL",
+            kpis=kpis_snapshot,
+            tablas=tablas_snapshot,
+            metadata={
+                "Supervisor": filtros_globales.get("supervisor", "TODOS"),
+                "Día Matinal": filtros_globales.get("dia_matinal", ""),
+                "Modo Proyección": modo_proyeccion,
+            },
+        )
 
 
 # ==========================================================

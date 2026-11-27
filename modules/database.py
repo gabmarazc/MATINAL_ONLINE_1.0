@@ -2180,6 +2180,39 @@ def _migrar_esquema_vta_cod_cliente_pad(conn):
     return True
 
 
+def _migrar_esquema_vta_sede(conn):
+    """
+    Migración aditiva y no destructiva de SQLite.vta.
+    Incorpora Sede cuando la tabla vta existente todavía
+    pertenece al contrato anterior. Los registros históricos se
+    conservan íntegramente y reciben NULL en Sede.
+    """
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND LOWER(name)='vta' LIMIT 1;"
+    )
+    if cursor.fetchone() is None:
+        return False
+    cursor.execute("PRAGMA table_info(vta);")
+    columnas = [fila[1] for fila in cursor.fetchall()]
+    if "Sede" in columnas:
+        return False
+    logger.warning("[VTA_MIGRACION] Incorporando columna Sede a SQLite.vta.")
+    try:
+        conn.execute("BEGIN IMMEDIATE;")
+        conn.execute('ALTER TABLE vta ADD COLUMN "Sede" TEXT;')
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        logger.exception("[VTA_MIGRACION] Error al incorporar Sede a SQLite.vta.")
+        raise
+    logger.info(
+        "[VTA_MIGRACION] Sede incorporada correctamente. "
+        "Los registros históricos existentes conservan NULL."
+    )
+    return True
+
+
 def _validar_esquema_vta_incremental(conn, df: pd.DataFrame):
     """Exige igualdad exacta entre CSV mensual y tabla vta persistida."""
     cursor = conn.cursor()
@@ -2356,6 +2389,7 @@ def sincronizar_vta_incremental(
     carga_inicial = not _tabla_vta_tiene_periodo_archivo(conn)
     if not carga_inicial:
         _migrar_esquema_vta_cod_cliente_pad(conn)
+        _migrar_esquema_vta_sede(conn)
     if carga_inicial:
         t0 = time.perf_counter()
         logger.warning(

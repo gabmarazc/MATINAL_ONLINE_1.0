@@ -8,6 +8,7 @@ from st_aggrid import AgGrid, GridOptionsBuilder
 from modules.business_rules.business_rules_tp import generar_business_rules_tp
 from modules.utils import tarjeta_metrica_html
 from modules import database as db
+from modules.snapshot_matinal import registrar_resultados
 
 
 @st.cache_data(show_spinner=False)
@@ -35,7 +36,7 @@ def _generar_excel_objetivos_tp(matriz_objetivos):
 
 
 @st.fragment
-def render_fragmento_interactivo_tp(br_data):
+def render_fragmento_interactivo_tp(br_data, filtros_globales):
     """
     Fragmento interactivo de presentación para Tienda Perfecta (TP).
     Aplica filtros visuales locales sobre el dataset maestro (detalle_tp) en memoria
@@ -662,6 +663,36 @@ def render_fragmento_interactivo_tp(br_data):
 
     st.divider()
 
+    # SNAPSHOT CENTRAL TP
+    registrar_resultados(
+        "TP",
+        "TP",
+        kpis={
+            "Clientes Censados": f"{kpis['Clientes_Censados']:,.0f}",
+            "Clientes Tienda Perfecta": f"{kpis['Clientes_TP']:,.0f}",
+            "% TP sobre Censados": f"{kpis['Porcentaje_Cumplimiento_TP']:,.2f}%",
+            "Puntuación Promedio": f"{kpis['Puntuacion_Promedio']:,.2f}",
+            "Objetivo TP Fijado": f"{kpis['Objetivo_TP']:,.0f}",
+            "% Cumplimiento Objetivo": f"{kpis['Cumplimiento_Objetivo_TP_Pct']:.2f}%",
+            "Gap TP": f"{kpis['Gap_TP']:,.0f}",
+            "Excedente TP": f"{kpis['Excedente_TP']:,.0f}",
+        },
+        tablas={
+            "Objetivos TP por Vendedor y Taxonomía": matriz_objetivos_taxonomia,
+            "Ranking TP por Vendedor": ranking_vendedor,
+            "Ranking TP por SubCanal": ranking_subcanal,
+            "Ranking TP por Taxonomía": ranking_taxonomia,
+        },
+        metadata={
+            "Supervisor": filtros_globales.get("supervisor", "TODOS")
+            if isinstance(filtros_globales, dict)
+            else "TODOS",
+            "Día Matinal": filtros_globales.get("dia_matinal", "")
+            if isinstance(filtros_globales, dict)
+            else "",
+        },
+    )
+
     st.markdown("### ⚔️ Tabla de Oportunidades (Clientes con Menor Puntuación)")
     st.markdown(
         "Listado de puntos de venta ordenados de menor a mayor puntuación en Tienda Perfecta para focalizar la gestión correctiva."
@@ -835,7 +866,7 @@ def render_rep_tp_core(bases=None, filtros_globales=None):
         return
 
     # Renderizado del fragmento interactivo con respuesta instantánea
-    render_fragmento_interactivo_tp(br_data)
+    render_fragmento_interactivo_tp(br_data, filtros_globales)
 
     t_dur = time.perf_counter() - t_rep_start
     print(f"[PERF_TP] render_rep_tp_core = {t_dur:.2f} s")

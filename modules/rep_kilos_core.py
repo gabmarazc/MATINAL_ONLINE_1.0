@@ -6,6 +6,7 @@ import pandas as pd
 import numpy as np
 from st_aggrid import AgGrid, GridOptionsBuilder, DataReturnMode, GridUpdateMode
 from modules.utils import tarjeta_metrica_html
+from modules.snapshot_matinal import registrar_resultados
 
 # REGLA FUNDAMENTAL: Consumo exclusivo de BUSINESS_RULES (Cero acceso a DB, SQLite, RAW o STAGING)
 from modules.business_rules.business_rules_kilos import obtener_matriz_kilos_comercial
@@ -330,6 +331,31 @@ def render_fragmento_interactivo_kilos_core(
 
     if not rep_display.empty:
         st.dataframe(rep_display, width="stretch", hide_index=True)
+
+        # SNAPSHOT CENTRAL: captura exclusivamente los resultados visibles.
+        registrar_resultados(
+            "KILOS",
+            "KILOS",
+            kpis={
+                "Arrastre": f"{total_arrastre:,.1f} kg",
+                "Actual": f"{total_actual:,.1f} kg",
+                "Reemp/AUS": f"{total_ajuste_reemp:,.1f} kg",
+                "Neto Operativo": f"{total_neto_operativo:,.1f} kg",
+                "% Avance": f"{pct_avance:,.2f}%",
+                "Objetivo del Mes": f"{total_objetivo_mes:,.1f} kg",
+                "Tendencia Kgs": f"{total_tendencia:,.1f} kg",
+                "Tendencia %": f"{pct_cumplimiento_obj:,.2f}%",
+            },
+            tablas={
+                "Avance de Kilos por Segmento": rep_display,
+            },
+            metadata={
+                "Supervisor": sup_filtro,
+                "Año": anio_op,
+                "Mes": mes_op,
+                "Modo Ajuste": modo_ajuste,
+            },
+        )
     else:
         st.info("No se encontraron registros de Kilos con los filtros seleccionados.")
 

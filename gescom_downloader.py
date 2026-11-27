@@ -11,7 +11,7 @@ Descarga desde GESCOM Web:
 Reglas:
 - Una sola autenticacion por ejecucion.
 - VTA conserva su logica mensual dinamica.
-- ALTAS se materializa desde el JSON del datasource "Creacion".
+- ALTAS materializa los cuatro datasources: Creacion, Activacion, Modificacion e Inactivacion.
 - Toda escritura se hace primero en un temporal.
 - Ante un error, el archivo productivo anterior permanece intacto.
 - No modifica SQLite ni VTA_CONSOLIDADO.parquet.
@@ -31,6 +31,7 @@ from typing import Any
 
 import requests
 from openpyxl import Workbook, load_workbook
+from openpyxl.worksheet.table import Table, TableStyleInfo
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
@@ -190,6 +191,27 @@ def calcular_periodo_mes_corriente() -> tuple[datetime, datetime, str]:
     fecha_fin = datetime(ahora.year, ahora.month, ultimo_dia)
     nombre_vta = f"{ahora.year:04d}-{ahora.month:02d}.csv"
     return fecha_inicio, fecha_fin, nombre_vta
+
+
+def calcular_periodos_vta() -> list[tuple[datetime, datetime, str]]:
+    """Mes corriente y, desde el día 20 inclusive, mes siguiente completo."""
+    ahora = datetime.now()
+    inicio_actual, fin_actual, nombre_actual = calcular_periodo_mes_corriente()
+    periodos = [(inicio_actual, fin_actual, nombre_actual)]
+
+    if ahora.day >= 20:
+        if ahora.month == 12:
+            anio_siguiente, mes_siguiente = ahora.year + 1, 1
+        else:
+            anio_siguiente, mes_siguiente = ahora.year, ahora.month + 1
+
+        ultimo_dia = calendar.monthrange(anio_siguiente, mes_siguiente)[1]
+        inicio_siguiente = datetime(anio_siguiente, mes_siguiente, 1)
+        fin_siguiente = datetime(anio_siguiente, mes_siguiente, ultimo_dia)
+        nombre_siguiente = f"{anio_siguiente:04d}-{mes_siguiente:02d}.csv"
+        periodos.append((inicio_siguiente, fin_siguiente, nombre_siguiente))
+
+    return periodos
 
 
 def fecha_gescom(fecha: datetime) -> str:
@@ -517,96 +539,154 @@ def descargar_vta(
 # ============================================================
 # ALTAS
 # ============================================================
-def extraer_tabla_altas(respuesta_json: Any) -> tuple[list[str], list[list[Any]]]:
+ALTAS_HOJAS = ["Creacion", "Activacion", "Modificacion", "Inactivacion"]
+ALTAS_TABLAS = {
+    "Creacion": "Table0",
+    "Activacion": "Table1",
+    "Modificacion": "Table2",
+    "Inactivacion": "Table3",
+}
+
+
+def extraer_hojas_altas(
+    respuesta_json: Any,
+) -> dict[str, tuple[list[str], list[list[Any]]]]:
     if not isinstance(respuesta_json, dict):
         raise RuntimeError("[ALTAS] La respuesta JSON no es un objeto.")
 
     main_datasource = respuesta_json.get("mainDatasource")
-    if main_datasource != ALTAS_DATASOURCE:
+    if main_datasource != "Creacion":
         raise RuntimeError(
             f"[ALTAS] mainDatasource inesperado: {main_datasource!r}; "
-            f"se esperaba {ALTAS_DATASOURCE!r}."
+            "se esperaba 'Creacion'."
         )
 
     datasources = respuesta_json.get("datasources")
     if not isinstance(datasources, list):
         raise RuntimeError("[ALTAS] No existe una lista 'datasources' valida.")
 
-    datasource = next(
-        (
-            item
-            for item in datasources
-            if isinstance(item, dict) and item.get("name") == ALTAS_DATASOURCE
-        ),
-        None,
-    )
-    if datasource is None:
-        raise RuntimeError("[ALTAS] No se encontro el datasource 'Creacion'.")
+    por_nombre = {
+        item.get("name"): item
+        for item in datasources
+        if isinstance(item, dict) and isinstance(item.get("name"), str)
+    }
 
-    tabla = datasource.get("table")
-    if not isinstance(tabla, list) or not tabla:
-        raise RuntimeError("[ALTAS] El datasource 'Creacion' no contiene tabla.")
-
-    cabecera = tabla[0]
-    filas = tabla[1:]
-
-    if cabecera != ALTAS_COLUMNAS_ESPERADAS:
+    nombres_recibidos = list(por_nombre)
+    faltantes = [nombre for nombre in ALTAS_HOJAS if nombre not in por_nombre]
+    if faltantes:
         raise RuntimeError(
-            "[ALTAS] Esquema inesperado. "
-            f"Recibido={cabecera!r}; esperado={ALTAS_COLUMNAS_ESPERADAS!r}."
+            f"[ALTAS] Faltan datasources obligatorios: {faltantes!r}. "
+            f"Recibidos={nombres_recibidos!r}."
         )
 
-    ancho = len(cabecera)
-    for numero_fila, fila in enumerate(filas, start=2):
-        if not isinstance(fila, list):
-            raise RuntimeError(f"[ALTAS] La fila {numero_fila} no es una lista.")
-        if len(fila) != ancho:
+    resultado: dict[str, tuple[list[str], list[list[Any]]]] = {}
+    ancho_esperado = len(ALTAS_COLUMNAS_ESPERADAS)
+
+    for nombre in ALTAS_HOJAS:
+        tabla = por_nombre[nombre].get("table")
+        if not isinstance(tabla, list) or not tabla:
             raise RuntimeError(
-                f"[ALTAS] La fila {numero_fila} tiene {len(fila)} valores; "
-                f"se esperaban {ancho}."
+                f"[ALTAS] El datasource {nombre!r} no contiene una tabla valida."
             )
 
-    return list(cabecera), filas
+        cabecera = tabla[0]
+        filas = tabla[1:]
+
+        if cabecera != ALTAS_COLUMNAS_ESPERADAS:
+            raise RuntimeError(
+                f"[ALTAS] Esquema inesperado en {nombre!r}. "
+                f"Recibido={cabecera!r}; esperado={ALTAS_COLUMNAS_ESPERADAS!r}."
+            )
+
+        for numero_fila, fila in enumerate(filas, start=2):
+            if not isinstance(fila, list):
+                raise RuntimeError(
+                    f"[ALTAS] {nombre!r}, fila {numero_fila}: no es una lista."
+                )
+            if len(fila) != ancho_esperado:
+                raise RuntimeError(
+                    f"[ALTAS] {nombre!r}, fila {numero_fila}: "
+                    f"tiene {len(fila)} valores; se esperaban {ancho_esperado}."
+                )
+
+        resultado[nombre] = (list(cabecera), filas)
+
+    return resultado
 
 
 def escribir_altas_xlsx_temporal(
     temporal: Path,
-    cabecera: list[str],
-    filas: list[list[Any]],
+    hojas: dict[str, tuple[list[str], list[list[Any]]]],
 ) -> None:
-    workbook = Workbook(write_only=True)
-    worksheet = workbook.create_sheet(title="ALTAS")
-    worksheet.append(cabecera)
+    workbook = Workbook()
+    workbook.remove(workbook.active)
 
-    # Se conservan los valores tal como llegan desde GESCOM.
-    for fila in filas:
-        worksheet.append(fila)
+    for nombre_hoja in ALTAS_HOJAS:
+        cabecera, filas = hojas[nombre_hoja]
+        worksheet = workbook.create_sheet(title=nombre_hoja)
+        worksheet.append(cabecera)
+
+        for fila in filas:
+            worksheet.append(fila)
+
+        ultima_fila = max(worksheet.max_row, 1)
+        referencia = f"A1:L{ultima_fila}"
+        tabla_excel = Table(
+            displayName=ALTAS_TABLAS[nombre_hoja],
+            ref=referencia,
+        )
+        tabla_excel.tableStyleInfo = TableStyleInfo(
+            name="TableStyleMedium2",
+            showFirstColumn=False,
+            showLastColumn=False,
+            showRowStripes=True,
+            showColumnStripes=False,
+        )
+        worksheet.add_table(tabla_excel)
 
     workbook.save(temporal)
 
 
-def validar_altas_xlsx(temporal: Path, cantidad_filas_esperada: int) -> None:
+def validar_altas_xlsx(
+    temporal: Path,
+    conteos_esperados: dict[str, int],
+) -> None:
     if not temporal.exists() or temporal.stat().st_size == 0:
         raise RuntimeError("[ALTAS] El XLSX temporal no existe o esta vacio.")
 
-    workbook = load_workbook(temporal, read_only=True, data_only=True)
+    workbook = load_workbook(temporal, read_only=False, data_only=True)
     try:
-        if "ALTAS" not in workbook.sheetnames:
-            raise RuntimeError("[ALTAS] El XLSX no contiene la hoja 'ALTAS'.")
-
-        worksheet = workbook["ALTAS"]
-        iterador = worksheet.iter_rows(values_only=True)
-        cabecera_leida = list(next(iterador, ()))
-
-        if cabecera_leida != ALTAS_COLUMNAS_ESPERADAS:
-            raise RuntimeError(f"[ALTAS] Cabecera XLSX invalida: {cabecera_leida!r}.")
-
-        filas_leidas = sum(1 for _ in iterador)
-        if filas_leidas != cantidad_filas_esperada:
+        if workbook.sheetnames != ALTAS_HOJAS:
             raise RuntimeError(
-                f"[ALTAS] Conteo inconsistente: XLSX={filas_leidas}, "
-                f"JSON={cantidad_filas_esperada}."
+                f"[ALTAS] Hojas u orden invalidos: {workbook.sheetnames!r}; "
+                f"esperado={ALTAS_HOJAS!r}."
             )
+
+        for nombre_hoja in ALTAS_HOJAS:
+            worksheet = workbook[nombre_hoja]
+            iterador = worksheet.iter_rows(values_only=True)
+            cabecera_leida = list(next(iterador, ()))
+
+            if cabecera_leida != ALTAS_COLUMNAS_ESPERADAS:
+                raise RuntimeError(
+                    f"[ALTAS] Cabecera invalida en {nombre_hoja!r}: {cabecera_leida!r}."
+                )
+
+            filas_leidas = sum(1 for _ in iterador)
+            esperado = conteos_esperados[nombre_hoja]
+            if filas_leidas != esperado:
+                raise RuntimeError(
+                    f"[ALTAS] Conteo inconsistente en {nombre_hoja!r}: "
+                    f"XLSX={filas_leidas}, JSON={esperado}."
+                )
+
+            tablas = list(worksheet.tables.keys())
+            tabla_esperada = ALTAS_TABLAS[nombre_hoja]
+            if tablas != [tabla_esperada]:
+                raise RuntimeError(
+                    f"[ALTAS] Tabla Excel invalida en {nombre_hoja!r}: "
+                    f"recibido={tablas!r}, esperado={[tabla_esperada]!r}."
+                )
     finally:
         workbook.close()
 
@@ -649,15 +729,18 @@ def descargar_altas(
         except ValueError as exc:
             raise RuntimeError("[ALTAS] La respuesta no contiene JSON valido.") from exc
 
-        cabecera, filas = extraer_tabla_altas(respuesta_json)
-        logging.info("[ALTAS] Filas recibidas: %s", len(filas))
+        hojas = extraer_hojas_altas(respuesta_json)
+        conteos = {nombre: len(filas) for nombre, (_, filas) in hojas.items()}
 
-        escribir_altas_xlsx_temporal(temporal, cabecera, filas)
-        validar_altas_xlsx(temporal, len(filas))
-        logging.info("[ALTAS] Validacion XLSX temporal: OK")
+        for nombre in ALTAS_HOJAS:
+            logging.info("[ALTAS] %s: %s filas recibidas", nombre, conteos[nombre])
+
+        escribir_altas_xlsx_temporal(temporal, hojas)
+        validar_altas_xlsx(temporal, conteos)
+        logging.info("[ALTAS] Validacion completa: 4 hojas y 4 tablas Excel: OK")
 
         os.replace(temporal, destino)
-        logging.info("[ALTAS] Archivo actualizado: %s", destino)
+        logging.info("[ALTAS] Archivo completo actualizado: %s", destino)
         return destino
 
     except Exception:
@@ -906,24 +989,41 @@ def descargar_tp(session: requests.Session) -> Path:
 # ============================================================
 def ejecutar_una_vez() -> None:
     validar_configuracion()
-    fecha_inicio, fecha_fin, nombre_vta = calcular_periodo_mes_corriente()
+    fecha_inicio, fecha_fin, _ = calcular_periodo_mes_corriente()
+    periodos_vta = calcular_periodos_vta()
 
     logging.info(
-        "Periodo solicitado: %s -> %s",
+        "Periodo corriente solicitado: %s -> %s",
         fecha_inicio.strftime("%d/%m/%Y"),
         fecha_fin.strftime("%d/%m/%Y"),
     )
+
+    if len(periodos_vta) == 2:
+        inicio_siguiente, fin_siguiente, nombre_siguiente = periodos_vta[1]
+        logging.info(
+            "[VTA] Día 20 o posterior: se agrega mes siguiente %s -> %s (%s)",
+            inicio_siguiente.strftime("%d/%m/%Y"),
+            fin_siguiente.strftime("%d/%m/%Y"),
+            nombre_siguiente,
+        )
 
     session = obtener_sesion_autenticada()
     errores: list[str] = []
 
     try:
         if DESCARGAR_VTA:
-            try:
-                descargar_vta(session, fecha_inicio, fecha_fin, nombre_vta)
-            except Exception as exc:
-                logging.exception("[VTA] ERROR: %s", exc)
-                errores.append(f"VTA: {exc}")
+            for inicio_vta, fin_vta, nombre_vta in periodos_vta:
+                try:
+                    logging.info(
+                        "[VTA] Periodo a descargar: %s -> %s (%s)",
+                        inicio_vta.strftime("%d/%m/%Y"),
+                        fin_vta.strftime("%d/%m/%Y"),
+                        nombre_vta,
+                    )
+                    descargar_vta(session, inicio_vta, fin_vta, nombre_vta)
+                except Exception as exc:
+                    logging.exception("[VTA %s] ERROR: %s", nombre_vta, exc)
+                    errores.append(f"VTA {nombre_vta}: {exc}")
 
         if DESCARGAR_ALTAS:
             try:

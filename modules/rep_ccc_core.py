@@ -12,6 +12,11 @@ from modules.business_rules.business_rules_ccc import (
     obtener_auditoria_taxonomias_ccc,
 )
 from modules import database as db
+from modules.snapshot_matinal import (
+    iniciar_snapshot,
+    registrar_resultados,
+    datos_descarga_snapshot,
+)
 
 
 def _tarjeta_metrica_compacta_html(
@@ -146,6 +151,7 @@ def render_fragmento_interactivo_ccc_core(
     detalle_ccc: pd.DataFrame,
     sup_seleccionado: str,
     dia_matinal: str,
+    filtros_globales: dict,
 ):
     """
     Fragmento interactivo de presentación para CCC.
@@ -158,6 +164,7 @@ def render_fragmento_interactivo_ccc_core(
 
     df_resumen_base = matriz_ccc.copy()
     df_detalle_base = detalle_ccc.copy() if detalle_ccc is not None else pd.DataFrame()
+    snapshot_ccc_registrado = False
 
     # Fallbacks seguros para columnas obligatorias del resumen
     if "Nombre" not in df_resumen_base.columns:
@@ -479,6 +486,33 @@ def render_fragmento_interactivo_ccc_core(
             theme="streamlit",
             fit_columns_on_grid_load=False,
         )
+
+        # SNAPSHOT PILOTO CCC
+        # Registra exclusivamente los 9 KPIs visibles y la tabla final mostrada.
+        # No registra Batalla CCC, auditorías ni detalle de clientes.
+        registrar_resultados(
+            "CCC",
+            "CCC",
+            kpis={
+                "Cartera Total": f"{tot_cartera:,.0f}",
+                "Altas": f"{tot_altas:,.0f}",
+                "Reactivaciones": f"{tot_reactivaciones:,.0f}",
+                "Cartera Neta": f"{tot_cartera_neta:,.0f}",
+                "CCC Vendedor": f"{tot_ccc_vendedor:,.0f}",
+                "NC": f"{tot_nc:,.0f}",
+                "Objetivo CCC": f"{tot_objetivo_ccc:,.0f}",
+                "% Cartera": f"{pct_cartera_global:,.2f}%",
+                "% Objetivo": f"{pct_objetivo_global:,.2f}%",
+            },
+            tablas={
+                "Resumen CCC por Taxonomía y Vendedor": display_resumen,
+            },
+            metadata={
+                "Supervisor": sup_seleccionado,
+                "Día Matinal": dia_matinal,
+            },
+        )
+        snapshot_ccc_registrado = True
     else:
         st.info("No hay datos en el resumen CCC para los filtros seleccionados.")
 
@@ -675,6 +709,30 @@ def render_fragmento_interactivo_ccc_core(
             key="btn_dl_batalla_ccc",
         )
 
+    st.divider()
+    st.markdown("### 📸 Snapshot Matinal · Piloto CCC")
+    st.caption(
+        "Incluye los 9 KPIs visibles y la tabla Resumen CCC actualmente renderizada. "
+        "No incluye Batalla CCC, auditorías ni datos de detalle."
+    )
+    if snapshot_ccc_registrado:
+        try:
+            nombre_snapshot, bytes_snapshot = datos_descarga_snapshot(
+                filtros_globales,
+                exigir_todos=False,
+            )
+            st.download_button(
+                label="📥 Descargar Snapshot Matinal (Piloto CCC)",
+                data=bytes_snapshot,
+                file_name=nombre_snapshot,
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key=f"btn_snapshot_matinal_ccc_{sup_seleccionado}",
+            )
+        except Exception as exc:
+            st.error(f"No se pudo construir el snapshot piloto de CCC: {exc}")
+    else:
+        st.info("No hay una tabla Resumen CCC visible para generar el snapshot piloto.")
+
 
 def render_rep_ccc_core(filtros_globales=None):
     """
@@ -807,9 +865,17 @@ def render_rep_ccc_core(filtros_globales=None):
         )
         return
 
+    # Inicializa el registro para el escenario aplicado. Si cambia el escenario,
+    # se limpia el registro anterior para no mezclar fotografías de días distintos.
+    iniciar_snapshot(filtros_globales)
+
     # Renderizado del fragmento interactivo
     render_fragmento_interactivo_ccc_core(
-        matriz_ccc, detalle_ccc, sup_filtro, dia_matinal
+        matriz_ccc,
+        detalle_ccc,
+        sup_filtro,
+        dia_matinal,
+        filtros_globales,
     )
 
     print(

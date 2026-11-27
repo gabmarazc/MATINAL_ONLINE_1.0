@@ -11,6 +11,7 @@ from modules.business_rules.business_rules_mn import (
     obtener_matriz_mn_comercial,
     calcular_resumen_mn_taxonomia,
 )
+from modules.snapshot_matinal import registrar_resultados
 
 
 def _tarjeta_metrica_compacta_html(
@@ -35,7 +36,7 @@ def _tarjeta_metrica_compacta_html(
 
 @st.fragment
 def render_fragmento_interactivo_mn_core(
-    matriz_mn: pd.DataFrame, sup_seleccionado: str
+    matriz_mn: pd.DataFrame, sup_seleccionado: str, filtros_globales: dict
 ):
     """
     Fragmento interactivo de presentación para MiNegocio.
@@ -334,6 +335,31 @@ def render_fragmento_interactivo_mn_core(
 
     st.divider()
 
+    # SNAPSHOT CENTRAL MINEGOCIO
+    registrar_resultados(
+        "MINEGOCIO",
+        "MINEGOCIO",
+        kpis={
+            "Ventas Totales": f"${tot_ventas:,.2f}",
+            "Venta Total MN+": f"${tot_mn:,.2f}",
+            "% Venta MN+": f"{pct_venta_mn:,.2f}%",
+            "Cartera Total": f"{tot_cartera:,.0f}",
+            "Cartera A": f"{cart_a:,.0f}",
+            "Cartera B": f"{cart_b:,.0f}",
+            "Cartera C": f"{cart_c:,.0f}",
+            "Cartera D": f"{cart_d:,.0f}",
+            "Clientes No Digital": f"{cnt_nodigital:,.0f}",
+            "Clientes Híbridos": f"{cnt_hibrido:,.0f}",
+            "Clientes Fully Digital": f"{cnt_fully:,.0f}",
+        },
+        tablas={"Resumen MiNegocio por Taxonomía y Vendedor": reporte_render_display},
+        metadata={
+            "Supervisor": sup_seleccionado,
+            "Día Matinal": filtros_globales.get("dia_matinal", ""),
+            "Día Venta": filtros_globales.get("dia_venta", ""),
+        },
+    )
+
     # --------------------------------------------------
     # SECCIÓN 4: BATALLA MINEGOCIO (EXCLUYE FULLY DIGITAL)
     # --------------------------------------------------
@@ -591,7 +617,7 @@ def render_rep_mn_core(filtros_globales=None):
         return
 
     # Invocación al fragmento visual
-    render_fragmento_interactivo_mn_core(matriz_mn, sup_filtro)
+    render_fragmento_interactivo_mn_core(matriz_mn, sup_filtro, filtros_globales)
 
     print(
         f"[PERF_CORE] Tiempo total render_rep_mn_core -> {time.perf_counter() - t0:.4f} s"

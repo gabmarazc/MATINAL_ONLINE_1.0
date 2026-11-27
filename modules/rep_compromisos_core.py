@@ -17,6 +17,7 @@ from modules.business_rules.business_rules_compromisos import (
     obtener_business_rules_compromisos,
 )
 from modules import database as db
+from modules.snapshot_matinal import registrar_resultados
 
 SUPERVISORES_VALIDOS = (60, 70)
 ORDEN_INDICADORES = [
@@ -270,6 +271,42 @@ def render_rep_compromisos_core(filtros_globales=None):
     _render_tablero(resultado["tablero"], f"Mesa Supervisor {supervisor_local}")
     _render_control_carga(
         resultado.get("control_carga", pd.DataFrame()), supervisor_local
+    )
+
+    # SNAPSHOT CENTRAL COMPROMISOS
+    # Captura exclusivamente la mesa visible del supervisor local y los 3 KPIs de carga visibles.
+    tablero_snapshot = _preparar_tablero_visual(resultado["tablero"])
+    control_snapshot = resultado.get("control_carga", pd.DataFrame())
+    carga_completa = (
+        int(control_snapshot["EstadoCarga"].eq("COMPLETA").sum())
+        if control_snapshot is not None and not control_snapshot.empty
+        else 0
+    )
+    carga_parcial = (
+        int(control_snapshot["EstadoCarga"].eq("PARCIAL").sum())
+        if control_snapshot is not None and not control_snapshot.empty
+        else 0
+    )
+    sin_carga = (
+        int(control_snapshot["EstadoCarga"].eq("SIN CARGA").sum())
+        if control_snapshot is not None and not control_snapshot.empty
+        else 0
+    )
+    registrar_resultados(
+        "COMPROMISOS",
+        "COMPROMISOS",
+        kpis={
+            "Carga completa": f"{carga_completa}",
+            "Carga parcial": f"{carga_parcial}",
+            "Sin carga": f"{sin_carga}",
+        },
+        tablas={f"Mesa Supervisor {supervisor_local}": tablero_snapshot},
+        metadata={
+            "Supervisor Global": filtros_globales.get("supervisor", "TODOS"),
+            "Supervisor Mesa": supervisor_local,
+            "Día Matinal": dia_matinal,
+            "Día Venta": filtros_globales.get("dia_venta", ""),
+        },
     )
 
     st.divider()

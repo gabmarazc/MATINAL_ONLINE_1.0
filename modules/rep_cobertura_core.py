@@ -13,6 +13,7 @@ from modules.core.core_cobertura import (
 )
 from modules.utils import parsear_fecha_robusta
 from modules import database as db
+from modules.snapshot_matinal import registrar_resultados
 
 
 @st.cache_data(show_spinner=False)
@@ -875,6 +876,30 @@ def render_rep_cobertura_core(filtros_globales=None):
             "df_batalla": df_batalla_innov_piv,
         },
     }
+
+    # SNAPSHOT CENTRAL DE COBERTURA
+    # Conserva las dos matrices finales del reporte (Marca e Innovación) para que
+    # la fotografía diaria no dependa del valor circunstancial del selector local.
+    # Vista Batalla queda expresamente fuera del snapshot.
+    tablas_snapshot = {}
+    if df_matriz_marca is not None and not df_matriz_marca.empty:
+        tablas_snapshot["Cobertura por Marca"] = df_matriz_marca
+    if df_matriz_innov is not None and not df_matriz_innov.empty:
+        tablas_snapshot["Cobertura por Innovación"] = df_matriz_innov
+
+    if tablas_snapshot:
+        registrar_resultados(
+            "COBERTURA",
+            "COBERTURA",
+            tablas=tablas_snapshot,
+            metadata={
+                "Supervisor": supervisor_global,
+                "Año": anio_op,
+                "Mes": mes_op,
+                "Día Matinal": dia_matinal,
+                "Día Venta": dia_venta,
+            },
+        )
 
     # 7. Invocación del fragmento interactivo aislado
     render_fragmento_interactivo_cobertura(

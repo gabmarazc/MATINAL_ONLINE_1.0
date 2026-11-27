@@ -16,6 +16,7 @@ import streamlit as st
 from modules.utils import tarjeta_metrica_html
 
 from modules.business_rules.business_rules_ryc import obtener_business_rules_ryc
+from modules.snapshot_matinal import registrar_resultados
 
 
 COLUMNAS_REPORTE = [
@@ -233,7 +234,7 @@ def _exportar_excel(matriz: pd.DataFrame, resumen: dict, metadata: dict) -> byte
 
 @st.fragment
 def render_fragmento_interactivo_ryc_core(
-    matriz, batalla, metadata, supervisor, anio_op, mes_op
+    matriz, batalla, metadata, supervisor, anio_op, mes_op, filtros_globales
 ):
     """Filtros locales del reporte completo, sin recalcular Business Rules."""
     matriz_base = _aplicar_supervisor(matriz, supervisor)
@@ -377,8 +378,9 @@ def render_fragmento_interactivo_ryc_core(
         )
 
     st.markdown("### Detalle por vendedor")
+    ryc_display = _preparar_visual(matriz_visible)
     st.dataframe(
-        _estilo_presupuesto(_preparar_visual(matriz_visible)),
+        _estilo_presupuesto(ryc_display),
         width="stretch",
         hide_index=True,
         column_config={
@@ -400,6 +402,24 @@ def render_fragmento_interactivo_ryc_core(
                 "Saldo Presupuesto", format="$ %.2f"
             ),
             "% Cambios": st.column_config.NumberColumn("% Cambios", format="%.2f%%"),
+        },
+    )
+
+    # SNAPSHOT CENTRAL RYC: KPIs y tabla agregada visible. Batalla queda fuera.
+    registrar_resultados(
+        "RYC",
+        "RYC",
+        kpis={
+            "% Total de Rechazos": f"{resumen['Pct_Rechazos']:,.2f}%",
+            "% Total de Cambios": f"{resumen['Pct_Cambios']:,.2f}%",
+        },
+        tablas={"Detalle por vendedor": ryc_display},
+        metadata={
+            "Supervisor": supervisor,
+            "Año": anio_op,
+            "Mes": mes_op,
+            "Día Matinal": filtros_globales.get("dia_matinal", ""),
+            "Día Venta": filtros_globales.get("dia_venta", ""),
         },
     )
 
@@ -471,5 +491,6 @@ def render_rep_ryc_core(filtros_globales=None):
         supervisor,
         anio,
         mes,
+        filtros_globales,
     )
     print(f"[PERF_CORE] render_rep_ryc_core -> {time.perf_counter() - t0:.4f} s")

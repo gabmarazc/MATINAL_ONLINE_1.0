@@ -1,227 +1,194 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""AU FASE 4 - Auditoría incremental estrictamente READ ONLY.
-Abre exclusivamente data/matinal_api_test.db con mode=ro&immutable=1.
-Escrituras productivas: NINGUNA.
-"""
+# AU.py
+# Comparacion empirica READ ONLY de Venta HOY para un vendedor.
+# Escrituras productivas: NINGUNA
 
 from __future__ import annotations
-import json, sqlite3
+
+import argparse
+import logging
+import sqlite3
 from pathlib import Path
-from urllib.parse import quote
 
-DB = Path("data") / "matinal_api_test.db"
+import pandas as pd
+
+# Reduce mensajes de Streamlit al ejecutar los CORE en modo terminal.
+logging.getLogger("streamlit").setLevel(logging.ERROR)
+logging.getLogger("streamlit.runtime").setLevel(logging.ERROR)
+
+from modules.core.core_rutas import obtener_core_rutas
+from modules.core.core_ventas_base import obtener_core_ventas_base
+
+TIPOS = {
+    "Venta",
+    "Devolución por Rechazo",
+    "Devolución por Canje",
+    "Débito",
+}
 
 
-def one(c, q, p=()):
-    r = c.execute(q, p).fetchone()
-    return None if r is None else r[0]
+def fecha_normalizada(valor) -> pd.Timestamp:
+    if isinstance(valor, pd.Timestamp):
+        return valor.normalize()
+    texto = str(valor).strip()
+    for formato in ("%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y"):
+        fecha = pd.to_datetime(texto, format=formato, errors="coerce")
+        if not pd.isna(fecha):
+            return pd.Timestamp(fecha).normalize()
+    raise ValueError(f"Fecha no reconocida: {valor!r}")
 
 
-def rows(c, q, p=()):
-    return c.execute(q, p).fetchall()
+def obtener_dia_venta(db_path: Path = Path("data") / "matinal.db") -> pd.Timestamp:
+    ruta = db_path.resolve().as_posix()
+    with sqlite3.connect(f"file:{ruta}?mode=ro", uri=True) as conn:
+        conn.execute("PRAGMA query_only=ON")
+        fila = conn.execute(
+            "SELECT VALOR FROM parametros WHERE PARAMETRO = 'Dia Venta' LIMIT 1"
+        ).fetchone()
+    if not fila or fila[0] is None or not str(fila[0]).strip():
+        raise RuntimeError("No se encontró 'Dia Venta' en SQLite.parametros.")
+    return fecha_normalizada(fila[0])
 
 
-def section(s):
-    print("\n[" + s + "]")
+def preparar_ventas() -> pd.DataFrame:
+    v = obtener_core_ventas_base().copy()
+    requeridas = {"Cliente", "CodVendedor", "FechaCarga_dt", "TipoDeVenta", "CantBase"}
+    faltan = sorted(requeridas - set(v.columns))
+    if faltan:
+        raise RuntimeError(f"CORE_VENTAS_BASE: faltan columnas {faltan}")
+
+    col_importe = "ImporteNeto" if "ImporteNeto" in v.columns else "ImporteNetoItem"
+    col_kilos = "PesoKg" if "PesoKg" in v.columns else "PesoKilos"
+    for col in (col_importe, col_kilos):
+        if col not in v.columns:
+            raise RuntimeError(f"CORE_VENTAS_BASE: falta {col}")
+
+    out = pd.DataFrame(index=v.index)
+    out["Cliente"] = pd.to_numeric(v["Cliente"], errors="coerce").astype("Int64")
+    out["CodVendedor"] = pd.to_numeric(v["CodVendedor"], errors="coerce").astype(
+        "Int64"
+    )
+    out["FechaCarga"] = pd.to_datetime(
+        v["FechaCarga_dt"], errors="coerce"
+    ).dt.normalize()
+    out["TipoDeVenta"] = v["TipoDeVenta"].astype("string").str.strip()
+    out["Importe"] = pd.to_numeric(v[col_importe], errors="coerce").fillna(0.0)
+    out["Kilos"] = pd.to_numeric(v[col_kilos], errors="coerce").fillna(0.0)
+    out["Cantidad"] = pd.to_numeric(v["CantBase"], errors="coerce").fillna(0.0)
+    return out.loc[out["TipoDeVenta"].isin(TIPOS)].copy()
 
 
-def main():
-    print("=" * 78)
-    print("AU FASE 4 - INCREMENTAL READ ONLY")
-    print(f"Base: {DB.resolve()}")
-    print("SQLite: SOLO LECTURA, IMMUTABLE")
+def clientes_ruta_dia(dia_venta: pd.Timestamp, vendedor: int) -> set[int]:
+    r = obtener_core_rutas().copy()
+    requeridas = {"Cliente", "CodVendedor", "FechaRuta"}
+    faltan = sorted(requeridas - set(r.columns))
+    if faltan:
+        raise RuntimeError(f"CORE_RUTAS: faltan columnas {faltan}")
+    r["Cliente"] = pd.to_numeric(r["Cliente"], errors="coerce").astype("Int64")
+    r["CodVendedor"] = pd.to_numeric(r["CodVendedor"], errors="coerce").astype("Int64")
+    r["FechaRuta"] = pd.to_datetime(r["FechaRuta"], errors="coerce").dt.normalize()
+    s = r.loc[
+        r["CodVendedor"].eq(vendedor) & r["FechaRuta"].eq(dia_venta), "Cliente"
+    ].dropna()
+    return set(int(x) for x in s.unique())
+
+
+def sumar(df: pd.DataFrame) -> dict[str, float]:
+    return {
+        "filas": int(len(df)),
+        "clientes": int(df["Cliente"].nunique()),
+        "importe": float(df["Importe"].sum()),
+        "kilos": float(df["Kilos"].sum()),
+        "cantidad": float(df["Cantidad"].sum()),
+    }
+
+
+def fmt(v: float) -> str:
+    return f"{v:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def imprimir(nombre: str, d: dict[str, float]) -> None:
+    print(f"\n{nombre}")
+    print(f"Filas: {d['filas']}")
+    print(f"Clientes: {d['clientes']}")
+    print(f"ImporteNetoItem: $ {fmt(d['importe'])}")
+    print(f"PesoKg: {fmt(d['kilos'])}")
+    print(f"CantBase: {fmt(d['cantidad'])}")
+
+
+def auditar(vendedor: int, exportar: bool) -> int:
+    print("=" * 110)
+    print("AU - COMPARACION VENTA HOY: REPORTE VS TODA LA VENTA DEL DIA")
     print("Escrituras productivas: NINGUNA")
-    print("=" * 78)
-    if not DB.exists():
-        print("FAIL Base inexistente")
-        return 2
-    uri = f"file:{quote(str(DB.resolve()))}?mode=ro&immutable=1"
-    con = sqlite3.connect(uri, uri=True)
-    con.row_factory = sqlite3.Row
-    c = con.cursor()
-    fail = []
-    warn = []
-    try:
-        section("1] INTEGRIDAD SQLITE")
-        ic = one(c, "PRAGMA integrity_check")
-        print("integrity_check:", ic)
-        if ic != "ok":
-            fail.append("integrity_check")
-        section("2] CURSORES")
-        curs = {
-            r["entidad"]: dict(r)
-            for r in rows(
-                c,
-                "SELECT entidad,endpoint,cursor_tipo,cursor_valor,ultima_sync_ok_utc,estado,detalle FROM raw_sync_state WHERE entidad IN ('ventas','repartos')",
+    print(f"Vendedor: {vendedor}")
+    print("=" * 110)
+
+    dv = obtener_dia_venta()
+    ventas = preparar_ventas()
+    base_dia_vendedor = ventas.loc[
+        ventas["FechaCarga"].eq(dv) & ventas["CodVendedor"].eq(vendedor)
+    ].copy()
+    cartera = clientes_ruta_dia(dv, vendedor)
+
+    # Forma 1: replica Venta HOY del reporte actual.
+    forma_reporte = base_dia_vendedor.loc[
+        base_dia_vendedor["Cliente"].isin(cartera)
+    ].copy()
+    # Forma 2: toda la venta cargada en Dia Venta para el vendedor, sin exigir visita en RUTAS.
+    forma_dia = base_dia_vendedor.copy()
+    diferencia = forma_dia.loc[~forma_dia["Cliente"].isin(cartera)].copy()
+
+    print(f"Dia Venta: {dv:%d/%m/%Y}")
+    print(
+        f"Clientes programados en CORE_RUTAS para vendedor {vendedor}: {len(cartera)}"
+    )
+    imprimir(
+        "FORMA 1 - COMO LO CALCULA EL REPORTE ACTUAL (Dia Venta + clientes en RUTAS)",
+        sumar(forma_reporte),
+    )
+    imprimir(
+        "FORMA 2 - SOLO DIA VENTA Y VENDEDOR (sin filtro de RUTAS)", sumar(forma_dia)
+    )
+    imprimir("DIFERENCIA - VENTA DEL DIA FUERA DE RUTAS", sumar(diferencia))
+
+    por_cliente = (
+        diferencia.groupby("Cliente", as_index=False)[["Importe", "Kilos", "Cantidad"]]
+        .sum()
+        .sort_values("Importe", ascending=False, kind="stable")
+    )
+    print("\nCLIENTES QUE EXPLICAN LA DIFERENCIA")
+    if por_cliente.empty:
+        print("Ninguno. Ambas formas coinciden.")
+    else:
+        print("Cliente | Importe | Kilos | Cantidad")
+        print("-" * 75)
+        for r in por_cliente.itertuples(index=False):
+            print(
+                f"{int(r.Cliente)} | $ {fmt(r.Importe)} | {fmt(r.Kilos)} | {fmt(r.Cantidad)}"
             )
-        }
-        for e, tipo in [("ventas", "position"), ("repartos", "trxid")]:
-            r = curs.get(e)
-            print(e, r if r else "SIN CURSOR")
-            if not r:
-                fail.append(f"{e} sin cursor")
-            elif (
-                r["cursor_tipo"] != tipo or r["estado"] != "OK" or not r["cursor_valor"]
-            ):
-                fail.append(f"cursor {e} inválido")
-        section("3] CAMBIOS VENTAS")
-        vn = one(c, "SELECT COUNT(*) FROM raw_ventas_cambios WHERE tipo='NOVEDAD'")
-        ve = one(c, "SELECT COUNT(*) FROM raw_ventas_cambios WHERE tipo='ELIMINADA'")
-        vp = one(c, "SELECT COUNT(*) FROM raw_ventas_cambios WHERE procesado=0")
-        vt = one(c, "SELECT COUNT(*) FROM raw_ventas_cambios")
-        print(f"novedades={vn}; eliminadas={ve}; total={vt}; pendientes={vp}")
-        if vn + ve != vt:
-            fail.append("conteo cambios ventas inconsistente")
-        if vp:
-            fail.append(f"cambios ventas pendientes={vp}")
-        dup = one(
-            c,
-            "SELECT COUNT(*) FROM (SELECT last_position,tipo,venta_id,COUNT(*) n FROM raw_ventas_cambios GROUP BY 1,2,3 HAVING n>1)",
-        )
-        print("duplicados referencias:", dup)
-        if dup:
-            fail.append("duplicados cambios ventas")
-        section("4] BAJAS / TOMBSTONES VENTAS")
-        marked = one(c, "SELECT COUNT(*) FROM raw_ventas WHERE eliminado=1")
-        tomb = one(
-            c,
-            "SELECT COUNT(*) FROM raw_ventas WHERE eliminado=1 AND json_extract(json_raw,'$.items') IS NULL",
-        )
-        active = one(c, "SELECT COUNT(*) FROM raw_ventas WHERE eliminado=0")
-        active_items = one(c, "SELECT COUNT(DISTINCT venta_id) FROM raw_venta_items")
-        print(
-            f"ventas eliminadas marcadas={marked}; tombstones mínimos={tomb}; activas={active}; ventas con items={active_items}"
-        )
-        if marked < ve:
-            fail.append("menos bajas marcadas que referencias eliminadas")
-        # Toda novedad procesada debe existir como RAW y no estar eliminada.
-        missing_nov = one(
-            c,
-            "SELECT COUNT(*) FROM raw_ventas_cambios ch LEFT JOIN raw_ventas v ON v.venta_id=ch.venta_id WHERE ch.tipo='NOVEDAD' AND ch.procesado=1 AND (v.venta_id IS NULL OR v.eliminado<>0)",
-        )
-        print("novedades procesadas sin RAW activo:", missing_nov)
-        if missing_nov:
-            fail.append("novedades sin RAW activo")
-        section("5] CAMBIOS REPARTOS")
-        rn = one(c, "SELECT COUNT(*) FROM raw_repartos_cambios WHERE tipo='NOVEDAD'")
-        re = one(c, "SELECT COUNT(*) FROM raw_repartos_cambios WHERE tipo='ELIMINADO'")
-        rp = one(c, "SELECT COUNT(*) FROM raw_repartos_cambios WHERE procesado=0")
-        rt = one(c, "SELECT COUNT(*) FROM raw_repartos_cambios")
-        print(f"novedades={rn}; eliminados={re}; total={rt}; pendientes={rp}")
-        if rn + re != rt:
-            fail.append("conteo cambios repartos inconsistente")
-        if rp:
-            fail.append(f"cambios repartos pendientes={rp}")
-        missing_rep = one(
-            c,
-            "SELECT COUNT(*) FROM raw_repartos_cambios ch LEFT JOIN raw_repartos r ON r.reparto_id=ch.reparto_id WHERE ch.tipo='NOVEDAD' AND ch.procesado=1 AND (r.reparto_id IS NULL OR r.eliminado<>0)",
-        )
-        print("novedades procesadas sin RAW activo:", missing_rep)
-        if missing_rep:
-            fail.append("repartos nuevos sin RAW")
-        section("6] SNAPSHOT REPARTOS")
-        reparto = one(c, "SELECT COUNT(*) FROM raw_repartos")
-        rv = one(c, "SELECT COUNT(*) FROM raw_reparto_ventas")
-        rc = one(c, "SELECT COUNT(*) FROM raw_reparto_clientes")
-        print(
-            f"raw_repartos={reparto}; raw_reparto_ventas={rv}; raw_reparto_clientes={rc}"
-        )
-        rhv = one(
-            c,
-            "SELECT COUNT(*) FROM raw_reparto_ventas x LEFT JOIN raw_repartos r ON r.reparto_id=x.reparto_id WHERE r.reparto_id IS NULL",
-        )
-        rhc = one(
-            c,
-            "SELECT COUNT(*) FROM raw_reparto_clientes x LEFT JOIN raw_repartos r ON r.reparto_id=x.reparto_id WHERE r.reparto_id IS NULL",
-        )
-        print(f"ventas reparto huérfanas={rhv}; clientes reparto huérfanos={rhc}")
-        if rhv or rhc:
-            fail.append("hijos reparto huérfanos")
-        # Fidelidad de arrays reparto contra tablas hijas.
-        expv = expc = 0
-        bad = 0
-        for r in rows(c, "SELECT json_raw FROM raw_repartos WHERE eliminado=0"):
-            try:
-                o = json.loads(r[0])
-                expv += len(o.get("ventas") or [])
-                expc += len(o.get("clientes") or [])
-            except Exception:
-                bad += 1
-        print(
-            f"JSON ventas={expv} vs tabla={rv}; JSON clientes={expc} vs tabla={rc}; JSON inválidos={bad}"
-        )
-        if expv != rv:
-            fail.append("pérdida reparto ventas")
-        if expc != rc:
-            fail.append("pérdida reparto clientes")
-        if bad:
-            fail.append("json repartos inválidos")
-        section("7] INTEGRIDAD RAW GENERAL")
-        for r in rows(c, "SELECT control,resultado FROM audit_raw_integridad"):
-            print(f"{r['control']}: {r['resultado']}")
-            if r["resultado"]:
-                fail.append(f"{r['control']}={r['resultado']}")
-        for r in rows(c, "SELECT entidad,resultado FROM audit_raw_json_invalido"):
-            print(f"json {r['entidad']}: {r['resultado']}")
-            if r["resultado"]:
-                fail.append(f"json {r['entidad']}={r['resultado']}")
-        section("8] RUNS DE SINCRONIZACIÓN")
-        enc = one(c, "SELECT COUNT(*) FROM raw_sync_runs WHERE estado='EN_CURSO'")
-        errs = one(c, "SELECT COUNT(*) FROM raw_sync_runs WHERE estado='ERROR'")
-        oks = one(c, "SELECT COUNT(*) FROM raw_sync_runs WHERE estado='OK'")
-        print(f"OK={oks}; ERROR={errs}; EN_CURSO={enc}")
-        if enc:
-            fail.append(f"runs EN_CURSO={enc}")
-        for r in rows(
-            c,
-            "SELECT run_id,proceso,modo,estado,iniciado_utc,finalizado_utc,registros_recibidos,error_texto FROM raw_sync_runs ORDER BY run_id DESC LIMIT 12",
-        ):
-            print(dict(r))
-        section("9] IDEMPOTENCIA OBSERVABLE")
-        for proc in ["incremental_ventas_v23", "incremental_repartos_v23"]:
-            rr = rows(
-                c,
-                "SELECT run_id,estado,detalle FROM raw_sync_runs WHERE proceso=? ORDER BY run_id DESC LIMIT 2",
-                (proc,),
-            )
-            print(proc, [dict(x) for x in rr])
-            if len(rr) < 2:
-                warn.append(
-                    f"{proc}: menos de dos ejecuciones para demostrar idempotencia"
-                )
-            elif rr[0]["estado"] != "OK":
-                fail.append(f"{proc} último run no OK")
-            else:
-                try:
-                    d = json.loads(rr[0]["detalle"] or "{}")
-                    changes = sum(
-                        v
-                        for k, v in d.items()
-                        if k in ("novedades", "eliminadas", "eliminados")
-                        and isinstance(v, int)
-                    )
-                    print("último ciclo cambios=", changes)
-                    if changes != 0:
-                        warn.append(f"{proc}: último ciclo no fue vacío")
-                except Exception:
-                    warn.append(f"{proc}: detalle no parseable")
-        section("10] DICTAMEN")
-        for x in warn:
-            print("WARN", x)
-        for x in fail:
-            print("FAIL", x)
-        if fail:
-            print("DICTAMEN: NO APROBADA")
-            return 1
-        if warn:
-            print("DICTAMEN: APROBADA CON OBSERVACIONES")
-            return 0
-        print("DICTAMEN: APROBADA")
-        return 0
-    finally:
-        con.close()
-        print("\nEscrituras productivas: NINGUNA")
+
+    if exportar:
+        salida = Path(f"AU_comparacion_vendedor_{vendedor}_{dv:%Y%m%d}.xlsx")
+        with pd.ExcelWriter(salida, engine="openpyxl") as writer:
+            forma_reporte.to_excel(writer, sheet_name="Forma_reporte", index=False)
+            forma_dia.to_excel(writer, sheet_name="Solo_dia_venta", index=False)
+            diferencia.to_excel(writer, sheet_name="Fuera_de_rutas", index=False)
+            por_cliente.to_excel(writer, sheet_name="Diferencia_cliente", index=False)
+        print(f"\nExcel de auditoria: {salida.resolve()}")
+
+    print("\nEscrituras productivas: NINGUNA")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description="AU READ ONLY: compara Venta HOY para un vendedor"
+    )
+    ap.add_argument("--vendedor", type=int, default=32)
+    ap.add_argument(
+        "--sin-excel", action="store_true", help="No genera el Excel auxiliar"
+    )
+    args = ap.parse_args()
+    return auditar(args.vendedor, not args.sin_excel)
 
 
 if __name__ == "__main__":

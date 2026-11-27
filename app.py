@@ -20,8 +20,28 @@ from modules.rep_gerencial_core import render_rep_gerencial_core
 from modules.rep_tp_core import render_rep_tp_core
 from modules.rep_compromisos_core import render_rep_compromisos_core
 from modules.rep_ryc_core import render_rep_ryc_core
+from modules.rep_seguimiento_entregas import render_reporte_seguimiento_entregas
 from modules import database as db
 from modules.core.core_validacion_periodo import validar_integridad_periodo_operativo
+from modules.snapshot_matinal import (
+    iniciar_orquestacion_central,
+    estado_orquestacion,
+    datos_descarga_snapshot_central,
+)
+
+# Módulos ya integrados al Excel central durante esta etapa incremental.
+# Esta lista se ampliará a medida que cada reporte sea validado empíricamente.
+SNAPSHOT_MODULOS_ACTUALES = [
+    "GERENCIAL",
+    "KILOS_CONSOLIDADO",
+    "KILOS",
+    "CCC",
+    "COBERTURA",
+    "RYC",
+    "MINEGOCIO",
+    "TP",
+    "COMPROMISOS",
+]
 
 st.set_page_config(
     page_title="Sistema de Gestión de Ventas - MABELHERDI S.A",
@@ -416,6 +436,10 @@ def main():
     titulos_tabs_maestro.append("🤝 Compromisos")
     claves_tabs_maestro.append("COMPROMISOS")
 
+    # Seguimiento de pedidos y entregas (Exclusivo Administrador)
+    if "Nivel 1" in nivel_actual:
+        titulos_tabs_maestro.append("🚚 Seguimiento Entregas")
+        claves_tabs_maestro.append("SEGUIMIENTO_ENTREGAS")
     # Parámetros (Exclusivo Administrador en entorno local)
     if "Nivel 1" in nivel_actual and es_local:
         titulos_tabs_maestro.append("⚙️ Parámetros")
@@ -439,6 +463,11 @@ def main():
                         "Complete las bases faltantes desde la pestaña Parámetros."
                     )
     else:
+        # Un único ciclo central por rerun y escenario operativo. Los reportes
+        # integrados registran aquí sus KPIs y tablas finales visibles.
+        if "Nivel 1" in nivel_actual:
+            iniciar_orquestacion_central(filtros_globales, limpiar=True)
+
         if "Nivel 1" in nivel_actual:
             if "GERENCIAL" in mapping_tabs:
                 with mapping_tabs["GERENCIAL"]:
@@ -513,6 +542,13 @@ def main():
                     render_rep_compromisos_core(filtros_globales)
                     print(
                         f"[PERF] render_rep_compromisos_core: {time.perf_counter() - t0_comp:.2f} s"
+                    )
+            if "SEGUIMIENTO_ENTREGAS" in mapping_tabs:
+                with mapping_tabs["SEGUIMIENTO_ENTREGAS"]:
+                    t0_seg = time.perf_counter()
+                    render_reporte_seguimiento_entregas(filtros_globales["dia_venta"])
+                    print(
+                        f"[PERF] render_reporte_seguimiento_entregas: {time.perf_counter() - t0_seg:.2f} s"
                     )
             if "PARAMETROS" in mapping_tabs:
                 with mapping_tabs["PARAMETROS"]:
@@ -638,6 +674,44 @@ def main():
                     print(
                         f"[PERF] render_rep_compromisos_core: {time.perf_counter() - t0_comp:.2f} s"
                     )
+
+    # ÚNICO PUNTO DE DESCARGA DEL SNAPSHOT DIARIO.
+    # Se muestra únicamente al Administrador y solo genera un Excel cuando todos
+    # los módulos de la etapa actual quedaron registrados en el mismo ciclo.
+    if estado_periodo["completo"] and "Nivel 1" in nivel_actual:
+        st.sidebar.markdown("---")
+        st.sidebar.subheader("📸 Snapshot Matinal")
+        estado_snapshot = estado_orquestacion(SNAPSHOT_MODULOS_ACTUALES)
+        st.sidebar.caption("Día Matinal: " + filtros_globales["dia_matinal"])
+
+        if estado_snapshot["completo"]:
+            try:
+                nombre_snapshot, bytes_snapshot, _ = datos_descarga_snapshot_central(
+                    filtros_globales,
+                    modulos_requeridos=SNAPSHOT_MODULOS_ACTUALES,
+                    exigir_completo=True,
+                )
+                st.sidebar.download_button(
+                    label="📥 Descargar Snapshot Diario",
+                    data=bytes_snapshot,
+                    file_name=nombre_snapshot,
+                    mime=(
+                        "application/vnd.openxmlformats-officedocument."
+                        "spreadsheetml.sheet"
+                    ),
+                    width="stretch",
+                    key="btn_snapshot_matinal_central",
+                )
+                st.sidebar.success(
+                    "Snapshot listo: " + ", ".join(estado_snapshot["presentes"])
+                )
+            except Exception as exc:
+                st.sidebar.error(f"No se pudo construir el snapshot central: {exc}")
+        else:
+            st.sidebar.warning(
+                "Snapshot incompleto. Faltan: "
+                + ", ".join(estado_snapshot["faltantes"])
+            )
 
     t_rerun_total = time.perf_counter() - t_rerun_start
     print(
