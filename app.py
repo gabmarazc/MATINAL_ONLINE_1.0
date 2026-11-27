@@ -181,30 +181,56 @@ def main():
             if not downloader_path.exists():
                 st.sidebar.error(f"No se encontró el downloader: {downloader_path}")
             else:
+                info_ejecucion = st.sidebar.empty()
+                info_ejecucion.info(f"Ejecutando: {downloader_path}")
+                salida_panel = st.sidebar.empty()
+                lineas_salida = []
+
                 with st.spinner("Ejecutando downloader de GESCOM..."):
-                    resultado = subprocess.run(
-                        [sys.executable, str(downloader_path)],
+                    proceso = subprocess.Popen(
+                        [sys.executable, "-u", str(downloader_path)],
                         cwd=str(downloader_path.parent),
-                        capture_output=True,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
                         text=True,
                         encoding="utf-8",
                         errors="replace",
+                        bufsize=1,
                     )
-                if resultado.returncode == 0:
-                    st.sidebar.success("Descarga GESCOM finalizada correctamente.")
-                    if resultado.stdout.strip():
-                        with st.sidebar.expander("Ver detalle de la descarga"):
-                            st.code(resultado.stdout, language="text")
+
+                    if proceso.stdout is None:
+                        st.sidebar.error(
+                            "No se pudo capturar la salida del downloader."
+                        )
+                        proceso.kill()
+                        resultado_codigo = 1
+                    else:
+                        for linea in proceso.stdout:
+                            linea = linea.rstrip()
+                            if linea:
+                                lineas_salida.append(linea)
+                                salida_panel.code(
+                                    "\n".join(lineas_salida[-12:]),
+                                    language="text",
+                                )
+                        resultado_codigo = proceso.wait()
+
+                if resultado_codigo == 0:
+                    evidencia_login = any(
+                        "Autenticacion GESCOM: OK" in linea for linea in lineas_salida
+                    )
+                    if evidencia_login:
+                        info_ejecucion.empty()
+                        salida_panel.empty()
+                        st.sidebar.success("Descarga GESCOM finalizada correctamente.")
+                    else:
+                        st.sidebar.error(
+                            "El proceso terminó sin error, pero no confirmó autenticación GESCOM."
+                        )
                 else:
                     st.sidebar.error(
-                        f"El downloader terminó con error (código {resultado.returncode})."
+                        f"El downloader terminó con error (código {resultado_codigo})."
                     )
-                    detalle = (resultado.stdout or "") + (resultado.stderr or "")
-                    if detalle.strip():
-                        with st.sidebar.expander(
-                            "Ver detalle del error", expanded=True
-                        ):
-                            st.code(detalle, language="text")
 
     if st.sidebar.button("🔄 Recargar Bases", width="stretch"):
         t_inicio = time.time()
