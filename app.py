@@ -2,6 +2,9 @@
 import streamlit as st
 import pandas as pd
 import time
+import subprocess
+import sys
+from pathlib import Path
 from datetime import date, timedelta
 from data_loader import cargar_todas_las_bases
 from modules.parametros import (
@@ -42,6 +45,16 @@ SNAPSHOT_MODULOS_ACTUALES = [
     "TP",
     "COMPROMISOS",
 ]
+
+
+def obtener_modulos_snapshot_para_nivel(nivel_actual: str) -> list[str]:
+    """Módulos de snapshot que el nivel actual realmente renderiza."""
+    if "Nivel 1" in nivel_actual:
+        return list(SNAPSHOT_MODULOS_ACTUALES)
+    if "Nivel 2" in nivel_actual:
+        return [m for m in SNAPSHOT_MODULOS_ACTUALES if m != "KILOS"]
+    return [m for m in SNAPSHOT_MODULOS_ACTUALES if m not in {"GERENCIAL", "KILOS"}]
+
 
 st.set_page_config(
     page_title="Sistema de Gestión de Ventas - MABELHERDI S.A",
@@ -160,6 +173,38 @@ def main():
         st.session_state["applied_dia_venta"] = def_vta
 
     st.sidebar.header("⚙️ Control de Datos")
+
+    # Descarga manual GESCOM: exclusiva del Administrador.
+    if "Nivel 1" in nivel_actual:
+        if st.sidebar.button("⬇️ Descargar datos desde GESCOM", width="stretch"):
+            downloader_path = Path(__file__).resolve().parent / "gescom_downloader.py"
+            if not downloader_path.exists():
+                st.sidebar.error(f"No se encontró el downloader: {downloader_path}")
+            else:
+                with st.spinner("Ejecutando downloader de GESCOM..."):
+                    resultado = subprocess.run(
+                        [sys.executable, str(downloader_path)],
+                        cwd=str(downloader_path.parent),
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                    )
+                if resultado.returncode == 0:
+                    st.sidebar.success("Descarga GESCOM finalizada correctamente.")
+                    if resultado.stdout.strip():
+                        with st.sidebar.expander("Ver detalle de la descarga"):
+                            st.code(resultado.stdout, language="text")
+                else:
+                    st.sidebar.error(
+                        f"El downloader terminó con error (código {resultado.returncode})."
+                    )
+                    detalle = (resultado.stdout or "") + (resultado.stderr or "")
+                    if detalle.strip():
+                        with st.sidebar.expander(
+                            "Ver detalle del error", expanded=True
+                        ):
+                            st.code(detalle, language="text")
 
     if st.sidebar.button("🔄 Recargar Bases", width="stretch"):
         t_inicio = time.time()
@@ -465,8 +510,7 @@ def main():
     else:
         # Un único ciclo central por rerun y escenario operativo. Los reportes
         # integrados registran aquí sus KPIs y tablas finales visibles.
-        if "Nivel 1" in nivel_actual:
-            iniciar_orquestacion_central(filtros_globales, limpiar=True)
+        iniciar_orquestacion_central(filtros_globales, limpiar=True)
 
         if "Nivel 1" in nivel_actual:
             if "GERENCIAL" in mapping_tabs:
@@ -676,19 +720,20 @@ def main():
                     )
 
     # ÚNICO PUNTO DE DESCARGA DEL SNAPSHOT DIARIO.
-    # Se muestra únicamente al Administrador y solo genera un Excel cuando todos
-    # los módulos de la etapa actual quedaron registrados en el mismo ciclo.
-    if estado_periodo["completo"] and "Nivel 1" in nivel_actual:
+    # Visible para todos los niveles. Cada perfil exige únicamente los módulos
+    # que realmente renderiza y tiene habilitados en su navegación.
+    if estado_periodo["completo"]:
+        modulos_snapshot_nivel = obtener_modulos_snapshot_para_nivel(nivel_actual)
         st.sidebar.markdown("---")
         st.sidebar.subheader("📸 Snapshot Matinal")
-        estado_snapshot = estado_orquestacion(SNAPSHOT_MODULOS_ACTUALES)
+        estado_snapshot = estado_orquestacion(modulos_snapshot_nivel)
         st.sidebar.caption("Día Matinal: " + filtros_globales["dia_matinal"])
 
         if estado_snapshot["completo"]:
             try:
                 nombre_snapshot, bytes_snapshot, _ = datos_descarga_snapshot_central(
                     filtros_globales,
-                    modulos_requeridos=SNAPSHOT_MODULOS_ACTUALES,
+                    modulos_requeridos=modulos_snapshot_nivel,
                     exigir_completo=True,
                 )
                 st.sidebar.download_button(
