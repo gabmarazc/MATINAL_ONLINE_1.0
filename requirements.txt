@@ -3,3 +3,6 @@ pandas>=2.0.0
 streamlit-aggrid>=1.0.5
 openpyxl>=3.1.0
 xlsxwriter>=3.1.0
+numpy>=2.5.5
+requests>=2.34.2
+playwright>=1.65.3

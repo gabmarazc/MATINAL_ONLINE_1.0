@@ -4,7 +4,7 @@
 gescom_downloader.py
 
 Descarga desde GESCOM Web:
-1. VTA del mes calendario corriente -> data/VTA/YYYY-MM.csv
+1. VTA del mes anterior y corriente; desde el día 20, también el siguiente -> data/VTA/YYYY-MM.csv
 2. ALTAS del mes calendario corriente -> data/ALTAS.xlsx
 3. UNIVERSO actual -> data/UNIVERSO.xlsx
 
@@ -57,6 +57,7 @@ DESCARGAR_VTA = True
 DESCARGAR_ALTAS = True
 DESCARGAR_UNIVERSO = True
 DESCARGAR_TP = True
+DESCARGAR_RUTAS = True
 
 # Rutas.
 BASE_DIR = Path(__file__).resolve().parent
@@ -66,6 +67,7 @@ CARPETA_LOGS = BASE_DIR / "logs"
 DESTINO_ALTAS = CARPETA_DATA / "ALTAS.xlsx"
 DESTINO_UNIVERSO = CARPETA_DATA / "UNIVERSO.xlsx"
 DESTINO_TP = CARPETA_DATA / "TP.xlsx"
+CARPETA_RUTAS = CARPETA_DATA / "RUTAS"
 
 # Tiempos.
 TIMEOUT_NAVEGADOR_MS = 90_000
@@ -80,6 +82,7 @@ GESCOM_REPORTE_VTA_ID = "2b43054b-4bb9-4d10-ac60-d300a4b2d1a3"
 GESCOM_REPORTE_ALTAS_ID = "9b4f001a-5f31-4a76-b884-9df5d8b3896c"
 GESCOM_REPORTE_UNIVERSO_ID = "540aa299-843e-4f6f-8b2f-44fcf092049d"
 GESCOM_REPORTE_TP_ID = "81221fe2-5545-47ec-a149-6c95d47afb44"
+GESCOM_REPORTE_RUTAS_ID = "e9720928-17e1-4cbc-ac8b-2305a428abdb"
 
 # Contrato de ALTAS.
 ALTAS_DATASOURCE = "Creacion"
@@ -159,6 +162,21 @@ TP_COLUMNAS_ESPERADAS = [
     "CumpleTiendaPerfecta",
 ]
 
+# Contrato literal de RUTAS.
+RUTAS_DATASOURCE = "Principal"
+RUTAS_COLUMNAS_ESPERADAS = [
+    "Codigo",
+    "Razon_Social",
+    "Direccion",
+    "Localidad",
+    "Telefono",
+    "ramo",
+    "codven",
+    "Vendedor",
+    "RutaPreventa",
+    "Orden",
+    "DigitalID",
+]
 # Validacion basica de VTA.
 TAMANO_MINIMO_VTA_BYTES = 1_024
 
@@ -194,10 +212,29 @@ def calcular_periodo_mes_corriente() -> tuple[datetime, datetime, str]:
 
 
 def calcular_periodos_vta() -> list[tuple[datetime, datetime, str]]:
-    """Mes corriente y, desde el día 20 inclusive, mes siguiente completo."""
+    """
+    Descarga siempre el mes anterior completo y el mes corriente completo.
+    Desde el día 20 inclusive agrega también el mes siguiente completo.
+
+    El orden es cronológico: anterior, corriente y, cuando corresponde, siguiente.
+    """
     ahora = datetime.now()
+
+    if ahora.month == 1:
+        anio_anterior, mes_anterior = ahora.year - 1, 12
+    else:
+        anio_anterior, mes_anterior = ahora.year, ahora.month - 1
+
+    ultimo_dia_anterior = calendar.monthrange(anio_anterior, mes_anterior)[1]
+    inicio_anterior = datetime(anio_anterior, mes_anterior, 1)
+    fin_anterior = datetime(anio_anterior, mes_anterior, ultimo_dia_anterior)
+    nombre_anterior = f"{anio_anterior:04d}-{mes_anterior:02d}.csv"
+
     inicio_actual, fin_actual, nombre_actual = calcular_periodo_mes_corriente()
-    periodos = [(inicio_actual, fin_actual, nombre_actual)]
+    periodos = [
+        (inicio_anterior, fin_anterior, nombre_anterior),
+        (inicio_actual, fin_actual, nombre_actual),
+    ]
 
     if ahora.day >= 20:
         if ahora.month == 12:
@@ -205,9 +242,9 @@ def calcular_periodos_vta() -> list[tuple[datetime, datetime, str]]:
         else:
             anio_siguiente, mes_siguiente = ahora.year, ahora.month + 1
 
-        ultimo_dia = calendar.monthrange(anio_siguiente, mes_siguiente)[1]
+        ultimo_dia_siguiente = calendar.monthrange(anio_siguiente, mes_siguiente)[1]
         inicio_siguiente = datetime(anio_siguiente, mes_siguiente, 1)
-        fin_siguiente = datetime(anio_siguiente, mes_siguiente, ultimo_dia)
+        fin_siguiente = datetime(anio_siguiente, mes_siguiente, ultimo_dia_siguiente)
         nombre_siguiente = f"{anio_siguiente:04d}-{mes_siguiente:02d}.csv"
         periodos.append((inicio_siguiente, fin_siguiente, nombre_siguiente))
 
@@ -306,6 +343,7 @@ def validar_configuracion() -> None:
         and not DESCARGAR_ALTAS
         and not DESCARGAR_UNIVERSO
         and not DESCARGAR_TP
+        and not DESCARGAR_RUTAS
     ):
         raise RuntimeError("Debe habilitarse al menos un reporte.")
 
@@ -985,6 +1023,167 @@ def descargar_tp(session: requests.Session) -> Path:
 
 
 # ============================================================
+# RUTAS
+# ============================================================
+def calcular_fechas_rutas() -> list[datetime]:
+    """Todos los días lunes-sábado del mes corriente y del mes siguiente."""
+    ahora = datetime.now()
+    if ahora.month == 12:
+        anio_sig, mes_sig = ahora.year + 1, 1
+    else:
+        anio_sig, mes_sig = ahora.year, ahora.month + 1
+    periodos = [(ahora.year, ahora.month), (anio_sig, mes_sig)]
+    fechas: list[datetime] = []
+    for anio, mes in periodos:
+        ultimo = calendar.monthrange(anio, mes)[1]
+        for dia in range(1, ultimo + 1):
+            f = datetime(anio, mes, dia)
+            if f.weekday() != 6:  # domingo: no hay rutas
+                fechas.append(f)
+    return fechas
+
+
+def nombre_ruta(fecha: datetime) -> str:
+    return f"{fecha.day}.{fecha.month}.{fecha.strftime('%y')}.xlsx"
+
+
+def construir_payload_rutas(fecha: datetime) -> dict[str, Any]:
+    if fecha.weekday() == 6:
+        raise ValueError("No se solicitan rutas para domingos.")
+    return {
+        "id": GESCOM_REPORTE_RUTAS_ID,
+        "reportInput": {
+            "filtersInput": {},
+            "parameters": {
+                "vendedorId": 0,
+                "listado": fecha.weekday(),
+                "activoId": 1,
+                "fechaVisita": fecha_gescom(fecha),
+            },
+        },
+    }
+
+
+def extraer_tabla_rutas(dato: Any) -> tuple[list[str], list[list[Any]]]:
+    if not isinstance(dato, dict):
+        raise RuntimeError("[RUTAS] La respuesta JSON no es un objeto.")
+    if dato.get("mainDatasource") != RUTAS_DATASOURCE:
+        raise RuntimeError(
+            f"[RUTAS] mainDatasource inesperado: {dato.get('mainDatasource')!r}."
+        )
+    datasources = dato.get("datasources")
+    if not isinstance(datasources, list):
+        raise RuntimeError("[RUTAS] No existe una lista datasources válida.")
+    ds = next(
+        (
+            x
+            for x in datasources
+            if isinstance(x, dict) and x.get("name") == RUTAS_DATASOURCE
+        ),
+        None,
+    )
+    if ds is None:
+        raise RuntimeError("[RUTAS] No se encontró el datasource Principal.")
+    tabla = ds.get("table")
+    if not isinstance(tabla, list) or not tabla:
+        raise RuntimeError("[RUTAS] Principal no contiene tabla válida.")
+    cabecera, filas = tabla[0], tabla[1:]
+    if cabecera != RUTAS_COLUMNAS_ESPERADAS:
+        raise RuntimeError(
+            f"[RUTAS] Esquema alterado. Recibido={cabecera!r}; esperado={RUTAS_COLUMNAS_ESPERADAS!r}."
+        )
+    ancho = len(cabecera)
+    for n, fila in enumerate(filas, start=2):
+        if not isinstance(fila, list) or len(fila) != ancho:
+            raise RuntimeError(
+                f"[RUTAS] Fila {n} inválida; se esperaban {ancho} valores."
+            )
+    if not filas:
+        raise RuntimeError(
+            "[RUTAS] El reporte no devolvió filas; no se reemplaza un archivo existente."
+        )
+    return list(cabecera), filas
+
+
+def escribir_rutas_xlsx_temporal(
+    temporal: Path, cabecera: list[str], filas: list[list[Any]]
+) -> None:
+    wb = Workbook(write_only=True)
+    ws = wb.create_sheet(title="Principal")
+    ws.append(cabecera)
+    for fila in filas:
+        ws.append(fila)
+    wb.save(temporal)
+
+
+def validar_rutas_xlsx(temporal: Path, cantidad: int) -> None:
+    if not temporal.exists() or temporal.stat().st_size == 0:
+        raise RuntimeError("[RUTAS] El XLSX temporal no existe o está vacío.")
+    wb = load_workbook(temporal, read_only=True, data_only=True)
+    try:
+        if "Principal" not in wb.sheetnames:
+            raise RuntimeError("[RUTAS] Falta la hoja Principal.")
+        it = wb["Principal"].iter_rows(values_only=True)
+        cabecera = list(next(it, ()))
+        if cabecera != RUTAS_COLUMNAS_ESPERADAS:
+            raise RuntimeError(
+                f"[RUTAS] Cabecera materializada alterada: {cabecera!r}."
+            )
+        filas = sum(1 for _ in it)
+        if filas != cantidad:
+            raise RuntimeError(
+                f"[RUTAS] Conteo inconsistente: XLSX={filas}, JSON={cantidad}."
+            )
+    finally:
+        wb.close()
+
+
+def descargar_ruta(session: requests.Session, fecha: datetime) -> Path:
+    nombre = nombre_ruta(fecha)
+    destino = CARPETA_RUTAS / nombre
+    temporal = CARPETA_RUTAS / f".{nombre}.descarga.tmp.xlsx"
+    CARPETA_RUTAS.mkdir(parents=True, exist_ok=True)
+    if temporal.exists():
+        temporal.unlink()
+    try:
+        respuesta = session.post(
+            GESCOM_REPORTE_URL,
+            json=construir_payload_rutas(fecha),
+            timeout=(30, TIMEOUT_DESCARGA_SEGUNDOS),
+        )
+        if respuesta.status_code != 200:
+            raise RuntimeError(
+                f"[RUTAS {fecha:%d/%m/%Y}] HTTP {respuesta.status_code}: {respuesta.text[:500].replace(chr(10), ' ')}"
+            )
+        content_type = respuesta.headers.get("Content-Type", "")
+        if "application/json" not in content_type.lower():
+            raise RuntimeError(f"[RUTAS] Content-Type inesperado: {content_type!r}.")
+        try:
+            dato = respuesta.json()
+        except ValueError as exc:
+            raise RuntimeError("[RUTAS] La respuesta no contiene JSON válido.") from exc
+        cabecera, filas = extraer_tabla_rutas(dato)
+        escribir_rutas_xlsx_temporal(temporal, cabecera, filas)
+        validar_rutas_xlsx(temporal, len(filas))
+        existia = destino.exists()
+        os.replace(temporal, destino)
+        logging.info(
+            "[RUTAS] %s | %s | filas=%s",
+            fecha.strftime("%d/%m/%Y"),
+            "SOBRESCRITO" if existia else "CREADO",
+            len(filas),
+        )
+        return destino
+    except Exception:
+        if temporal.exists():
+            try:
+                temporal.unlink()
+            except OSError:
+                logging.exception("[RUTAS] No se pudo eliminar temporal: %s", temporal)
+        raise
+
+
+# ============================================================
 # ORQUESTACION
 # ============================================================
 def ejecutar_una_vez() -> None:
@@ -998,8 +1197,16 @@ def ejecutar_una_vez() -> None:
         fecha_fin.strftime("%d/%m/%Y"),
     )
 
-    if len(periodos_vta) == 2:
-        inicio_siguiente, fin_siguiente, nombre_siguiente = periodos_vta[1]
+    inicio_anterior, fin_anterior, nombre_anterior = periodos_vta[0]
+    logging.info(
+        "[VTA] Control permanente: se descarga mes anterior completo %s -> %s (%s)",
+        inicio_anterior.strftime("%d/%m/%Y"),
+        fin_anterior.strftime("%d/%m/%Y"),
+        nombre_anterior,
+    )
+
+    if len(periodos_vta) == 3:
+        inicio_siguiente, fin_siguiente, nombre_siguiente = periodos_vta[2]
         logging.info(
             "[VTA] Día 20 o posterior: se agrega mes siguiente %s -> %s (%s)",
             inicio_siguiente.strftime("%d/%m/%Y"),
@@ -1011,6 +1218,20 @@ def ejecutar_una_vez() -> None:
     errores: list[str] = []
 
     try:
+        if DESCARGAR_RUTAS:
+            fechas_rutas = calcular_fechas_rutas()
+            logging.info(
+                "[RUTAS] Fechas mes corriente + siguiente (sin domingos): %s",
+                len(fechas_rutas),
+            )
+            for fecha_ruta in fechas_rutas:
+                try:
+                    descargar_ruta(session, fecha_ruta)
+                except Exception as exc:
+                    logging.exception(
+                        "[RUTAS %s] ERROR: %s", fecha_ruta.strftime("%d/%m/%Y"), exc
+                    )
+                    errores.append(f"RUTAS {fecha_ruta:%d/%m/%Y}: {exc}")
         if DESCARGAR_VTA:
             for inicio_vta, fin_vta, nombre_vta in periodos_vta:
                 try:
@@ -1053,7 +1274,7 @@ def ejecutar_una_vez() -> None:
 
 def main() -> int:
     configurar_logging()
-    logging.info("=== GESCOM DOWNLOADER: VTA + ALTAS + UNIVERSO + TP ===")
+    logging.info("=== GESCOM DOWNLOADER: RUTAS + VTA + ALTAS + UNIVERSO + TP ===")
 
     while True:
         try:

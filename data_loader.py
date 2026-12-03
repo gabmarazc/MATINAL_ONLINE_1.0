@@ -52,7 +52,6 @@ def sincronizar_archivos_excel_locales(forzar=False):
     mapeo_claves = {
         "vta": ["vta"],
         "universo": ["universo"],
-        "rutas": ["ruta"],
         "altas": ["alta"],
         "maestro_vendedores": ["vendedor", "maestro_vendedores"],
         "maestro_segmentos": ["segmento", "maestro_segmentos"],
@@ -126,7 +125,16 @@ def cargar_todas_las_bases(forzar=False):
 
     df_vta = db.cargar_tabla_sql("SELECT * FROM vta")
     df_universo = db.cargar_tabla_sql("SELECT * FROM universo")
-    df_rutas = db.cargar_tabla_sql("SELECT * FROM rutas")
+    df_rutas = db.cargar_tabla_sql(
+        """
+        SELECT
+            Fecha,
+            Codigo,
+            Razon_Social,
+            codven
+        FROM rutas_hist
+        """
+    )
     df_altas = db.cargar_tabla_sql("SELECT * FROM altas")
     df_tp = db.cargar_tabla_sql("SELECT * FROM tp")
     df_chkin = db.cargar_tabla_sql("SELECT * FROM chkin")

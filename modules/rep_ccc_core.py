@@ -294,11 +294,20 @@ def render_fragmento_interactivo_ccc_core(
             df_detalle_filtrado, df_resumen_base
         )
 
-    # Lógica ES_DEL_DIA basada estrictamente en la tabla rutas (Fecha, Codigo)
+    # Lógica ES_DEL_DIA basada estrictamente en rutas_hist (Fecha, Codigo)
     clientes_del_dia_set = set()
     if dia_matinal and str(dia_matinal).strip():
         try:
-            df_rutas_db = db.cargar_tabla_sql("SELECT * FROM rutas")
+            df_rutas_db = db.cargar_tabla_sql(
+                """
+                SELECT
+                    Fecha,
+                    Codigo,
+                    Razon_Social,
+                    codven
+                FROM rutas_hist
+                """
+            )
             if df_rutas_db is not None and not df_rutas_db.empty:
                 df_rutas = df_rutas_db.copy()
                 df_rutas["Fecha_dt"] = pd.to_datetime(

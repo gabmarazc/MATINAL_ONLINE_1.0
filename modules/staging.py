@@ -257,14 +257,29 @@ def obtener_staging_clientes():
 @st.cache_data(show_spinner=False)
 def obtener_staging_rutas():
     """
-    Capa Staging (Técnica Pura): Carga la tabla cruda de rutas.
+    Capa Staging (Técnica Pura): ingesta institucional desde rutas_hist.
+    Conserva exactamente el contrato histórico consumido aguas abajo:
+    Fecha, Codigo, Razon_Social y codven.
     """
     t0 = time.perf_counter()
+    columnas = ["Fecha", "Codigo", "Razon_Social", "codven"]
     try:
-        rutas = db.cargar_tabla_sql("SELECT * FROM rutas")
+        rutas = db.cargar_tabla_sql(
+            """
+            SELECT
+                Fecha,
+                Codigo,
+                Razon_Social,
+                codven
+            FROM rutas_hist
+            """
+        )
     except Exception:
-        rutas = pd.DataFrame()
-    print(f"[PERF_CORE] 2) obtener_staging_rutas -> {time.perf_counter() - t0:.4f} s")
+        rutas = pd.DataFrame(columns=columnas)
+    print(
+        f"[PERF_CORE] 2) obtener_staging_rutas -> "
+        f"{time.perf_counter() - t0:.4f} s | filas={len(rutas)}"
+    )
     return rutas
 
 

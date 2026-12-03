@@ -2596,6 +2596,413 @@ def sincronizar_vta_incremental(
     }
 
 
+# =============================================================================
+# RUTAS_HIST - SINCRONIZACION INCREMENTAL DESDE data/RUTAS
+# =============================================================================
+RUTAS_HIST_DIRECTORIO = os.path.join("data", "RUTAS")
+RUTAS_HIST_COLUMNAS_ORIGEN = [
+    "Codigo",
+    "Razon_Social",
+    "Direccion",
+    "Localidad",
+    "Telefono",
+    "ramo",
+    "codven",
+    "Vendedor",
+    "RutaPreventa",
+    "Orden",
+    "DigitalID",
+]
+RUTAS_HIST_COLUMNAS_SQL = ["Fecha"] + RUTAS_HIST_COLUMNAS_ORIGEN + ["ArchivoOrigen"]
+RUTAS_HIST_PATRON = re.compile(r"^(\d{1,2})\.(\d{1,2})\.(\d{2})\.xlsx$", re.IGNORECASE)
+
+
+def _fecha_rutas_desde_nombre(nombre_archivo: str) -> str:
+    """Convierte D.M.AA.xlsx en YYYY-MM-DD y rechaza nombres no contractuales."""
+    nombre = os.path.basename(str(nombre_archivo)).strip()
+    match = RUTAS_HIST_PATRON.fullmatch(nombre)
+    if match is None:
+        raise ValueError(
+            f"Archivo RUTAS invalido. Se esperaba D.M.AA.xlsx y se recibio: {nombre}."
+        )
+    dia, mes, anio_corto = map(int, match.groups())
+    try:
+        return datetime(2000 + anio_corto, mes, dia).strftime("%Y-%m-%d")
+    except ValueError as exc:
+        raise ValueError(f"Fecha invalida en archivo RUTAS: {nombre}.") from exc
+
+
+def _listar_xlsx_rutas(ruta_directorio: str) -> dict:
+    """Devuelve {Fecha: ruta} y rechaza XLSX con nombre invalido o fecha duplicada."""
+    if not os.path.isdir(ruta_directorio):
+        raise ValueError(f"El directorio RUTAS no existe: {ruta_directorio}")
+    archivos = {}
+    invalidos = []
+    for nombre in sorted(os.listdir(ruta_directorio)):
+        ruta = os.path.join(ruta_directorio, nombre)
+        if (
+            not nombre.lower().endswith(".xlsx")
+            or nombre.startswith("~$")
+            or not os.path.isfile(ruta)
+        ):
+            continue
+        try:
+            fecha = _fecha_rutas_desde_nombre(nombre)
+        except ValueError:
+            invalidos.append(nombre)
+            continue
+        if fecha in archivos:
+            raise ValueError(
+                f"Existe mas de un XLSX de RUTAS para {fecha}: "
+                f"{os.path.basename(archivos[fecha])} y {nombre}."
+            )
+        archivos[fecha] = ruta
+    if invalidos:
+        raise ValueError(f"RUTAS contiene XLSX con nombre invalido: {invalidos[:20]}")
+    return archivos
+
+
+def _crear_esquema_rutas_hist(conn):
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS rutas_hist (
+            Fecha TEXT NOT NULL,
+            Codigo INTEGER NOT NULL,
+            Razon_Social TEXT,
+            Direccion TEXT,
+            Localidad TEXT,
+            Telefono TEXT,
+            ramo TEXT,
+            codven INTEGER NOT NULL,
+            Vendedor TEXT,
+            RutaPreventa TEXT,
+            Orden INTEGER,
+            DigitalID TEXT,
+            ArchivoOrigen TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS rutas_hist_archivos_control (
+            Fecha TEXT PRIMARY KEY,
+            NombreArchivo TEXT NOT NULL,
+            RutaArchivo TEXT NOT NULL,
+            Bytes INTEGER NOT NULL,
+            MTimeNs INTEGER NOT NULL,
+            HashSHA256 TEXT NOT NULL,
+            CantidadFilas INTEGER NOT NULL,
+            FechaCargaSistema TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_rutas_hist_fecha ON rutas_hist (Fecha);
+        CREATE INDEX IF NOT EXISTS idx_rutas_hist_codigo ON rutas_hist (Codigo);
+        CREATE INDEX IF NOT EXISTS idx_rutas_hist_codven ON rutas_hist (codven);
+        CREATE INDEX IF NOT EXISTS idx_rutas_hist_fecha_codigo ON rutas_hist (Fecha, Codigo);
+        """
+    )
+    columnas = [
+        fila[1] for fila in conn.execute("PRAGMA table_info(rutas_hist);").fetchall()
+    ]
+    if columnas != RUTAS_HIST_COLUMNAS_SQL:
+        raise ValueError(
+            "SQLite.rutas_hist no cumple el contrato esperado. "
+            f"Esperadas={RUTAS_HIST_COLUMNAS_SQL}; encontradas={columnas}."
+        )
+
+
+def _leer_xlsx_rutas_hist(ruta_archivo: str, fecha: str) -> pd.DataFrame:
+    """Lee la hoja Principal y materializa la fecha exclusivamente desde el nombre."""
+    if os.path.getsize(ruta_archivo) == 0:
+        raise ValueError(f"RUTAS contiene un XLSX vacio: {ruta_archivo}")
+    xls = pd.ExcelFile(ruta_archivo)
+    if "Principal" not in xls.sheet_names:
+        raise ValueError(
+            f"RUTAS {os.path.basename(ruta_archivo)} no contiene la hoja Principal. "
+            f"Hojas encontradas={xls.sheet_names}."
+        )
+    df = pd.read_excel(ruta_archivo, sheet_name="Principal", dtype=object)
+    df.columns = [str(col).strip() for col in df.columns]
+    if list(df.columns) != RUTAS_HIST_COLUMNAS_ORIGEN:
+        raise ValueError(
+            f"RUTAS {os.path.basename(ruta_archivo)} cambio de esquema. "
+            f"Recibidas={list(df.columns)}; esperadas={RUTAS_HIST_COLUMNAS_ORIGEN}."
+        )
+    df = df.dropna(how="all").copy()
+    if df.empty:
+        raise ValueError(
+            f"RUTAS {os.path.basename(ruta_archivo)} no contiene filas; "
+            "por seguridad no se reemplaza la fecha vigente."
+        )
+    for col in ["Codigo", "codven", "Orden"]:
+        serie = pd.to_numeric(df[col], errors="coerce")
+        if col in ["Codigo", "codven"] and serie.isna().any():
+            ejemplos = df.loc[serie.isna(), col].head(5).tolist()
+            raise ValueError(
+                f"RUTAS {os.path.basename(ruta_archivo)} contiene {col} no numerico. "
+                f"Ejemplos={ejemplos}."
+            )
+        no_enteros = serie.notna() & (serie % 1 != 0)
+        if no_enteros.any():
+            raise ValueError(
+                f"RUTAS {os.path.basename(ruta_archivo)} contiene {col} no entero."
+            )
+        df[col] = serie.astype("Int64")
+    df.insert(0, "Fecha", fecha)
+    df["ArchivoOrigen"] = os.path.basename(ruta_archivo)
+    return df[RUTAS_HIST_COLUMNAS_SQL].copy()
+
+
+def _valor_sqlite_nativo_rutas(valor):
+    """Convierte escalares Pandas/NumPy a tipos nativos compatibles con sqlite3."""
+    if pd.isna(valor):
+        return None
+    if hasattr(valor, "item"):
+        valor = valor.item()
+    return valor
+
+
+def sincronizar_rutas_hist_incremental(
+    conn, ruta_directorio: str = RUTAS_HIST_DIRECTORIO
+) -> dict:
+    """
+    Sincroniza data/RUTAS -> SQLite.rutas_hist por fotografia diaria.
+
+    Reglas institucionales:
+    - D.M.AA.xlsx representa la fotografia completa de esa Fecha.
+    - Si mtime y tamano no cambian, el archivo no se relee.
+    - Si cambian los metadatos, se calcula SHA-256.
+    - Si el hash cambio, se reemplaza integramente SOLO esa Fecha.
+    - Si el hash es identico, solo se actualizan metadatos del control.
+    - Un archivo ausente NO elimina historia ya materializada.
+    - Toda sustitucion de fechas cambiadas es atomica; cualquier error hace ROLLBACK.
+    """
+    t0 = time.perf_counter()
+    archivos = _listar_xlsx_rutas(ruta_directorio)
+    if not archivos:
+        raise ValueError(
+            f"No se encontraron XLSX diarios de RUTAS en: {ruta_directorio}"
+        )
+    _crear_esquema_rutas_hist(conn)
+    controles = {
+        str(fila[0]): {
+            "nombre": str(fila[1]),
+            "ruta": str(fila[2]),
+            "bytes": int(fila[3]),
+            "mtime_ns": int(fila[4]),
+            "hash": str(fila[5]),
+            "filas": int(fila[6]),
+        }
+        for fila in conn.execute(
+            """
+            SELECT Fecha, NombreArchivo, RutaArchivo, Bytes, MTimeNs,
+                   HashSHA256, CantidadFilas
+            FROM rutas_hist_archivos_control;
+            """
+        ).fetchall()
+    }
+    pendientes = []
+    metadatos_identicos = 0
+    hash_identico = 0
+    for fecha, ruta in archivos.items():
+        stat = os.stat(ruta)
+        version = {
+            "nombre": os.path.basename(ruta),
+            "ruta": os.path.abspath(ruta),
+            "bytes": int(stat.st_size),
+            "mtime_ns": int(stat.st_mtime_ns),
+        }
+        control = controles.get(fecha)
+        if (
+            control is not None
+            and control["bytes"] == version["bytes"]
+            and control["mtime_ns"] == version["mtime_ns"]
+        ):
+            metadatos_identicos += 1
+            continue
+        version["hash"] = _hash_archivo_sha256(ruta)
+        if control is not None and version["hash"] == control["hash"]:
+            conn.execute(
+                """
+                UPDATE rutas_hist_archivos_control
+                SET NombreArchivo=?, RutaArchivo=?, Bytes=?, MTimeNs=?
+                WHERE Fecha=?;
+                """,
+                (
+                    version["nombre"],
+                    version["ruta"],
+                    version["bytes"],
+                    version["mtime_ns"],
+                    fecha,
+                ),
+            )
+            hash_identico += 1
+            continue
+        motivo = "SIN_CONTROL" if control is None else "CONTENIDO_MODIFICADO"
+        pendientes.append((fecha, ruta, version, motivo))
+    conn.commit()
+    ausentes = sorted(set(controles) - set(archivos))
+    if ausentes:
+        logger.warning(
+            "[RUTAS_HIST] %d fechas del control no tienen XLSX actual. "
+            "No se elimina historia. Primeras=%s",
+            len(ausentes),
+            ausentes[:10],
+        )
+    if not pendientes:
+        total = int(conn.execute("SELECT COUNT(*) FROM rutas_hist;").fetchone()[0])
+        logger.info(
+            "[RUTAS_HIST] SIN_CAMBIOS | archivos=%d | metadatos_iguales=%d | "
+            "hash_igual=%d | ausentes=%d | total=%d | duracion=%.2f s.",
+            len(archivos),
+            metadatos_identicos,
+            hash_identico,
+            len(ausentes),
+            total,
+            time.perf_counter() - t0,
+        )
+        return {
+            "modo": "SIN_CAMBIOS",
+            "archivos": len(archivos),
+            "fechas": [],
+            "filas_insertadas": 0,
+            "filas_eliminadas": 0,
+            "total_final": total,
+            "ausentes": ausentes,
+        }
+    preparados = {}
+    for fecha, ruta, version, motivo in pendientes:
+        df = _leer_xlsx_rutas_hist(ruta, fecha)
+        preparados[fecha] = (df, version, motivo)
+        logger.info(
+            "[RUTAS_HIST] Detectada %s | %s | filas=%d | archivo=%s.",
+            fecha,
+            motivo,
+            len(df),
+            version["nombre"],
+        )
+    filas_antes = {
+        fecha: int(
+            conn.execute(
+                "SELECT COUNT(*) FROM rutas_hist WHERE Fecha=?;", (fecha,)
+            ).fetchone()[0]
+        )
+        for fecha in preparados
+    }
+    columnas_sql = _columnas_sql_quoted(RUTAS_HIST_COLUMNAS_SQL)
+    placeholders = ", ".join("?" for _ in RUTAS_HIST_COLUMNAS_SQL)
+    sentencia = f"INSERT INTO rutas_hist ({columnas_sql}) VALUES ({placeholders});"
+    ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        conn.execute("BEGIN IMMEDIATE;")
+        for fecha, (df, version, motivo) in preparados.items():
+            conn.execute("DELETE FROM rutas_hist WHERE Fecha=?;", (fecha,))
+            filas = [
+                tuple(_valor_sqlite_nativo_rutas(valor) for valor in fila)
+                for fila in df.itertuples(index=False, name=None)
+            ]
+            conn.executemany(sentencia, filas)
+
+            tipos_invalidos = conn.execute(
+                """
+                SELECT
+                    SUM(CASE WHEN typeof(Codigo) <> 'integer' THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN typeof(codven) <> 'integer' THEN 1 ELSE 0 END)
+                FROM rutas_hist
+                WHERE Fecha = ?;
+                """,
+                (fecha,),
+            ).fetchone()
+            codigo_invalidos = int(tipos_invalidos[0] or 0)
+            codven_invalidos = int(tipos_invalidos[1] or 0)
+            if codigo_invalidos or codven_invalidos:
+                raise AssertionError(
+                    f"Tipos SQLite invalidos en RUTAS_HIST {fecha}: "
+                    f"Codigo no-integer={codigo_invalidos}, "
+                    f"codven no-integer={codven_invalidos}."
+                )
+
+            filas_sql = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM rutas_hist WHERE Fecha=?;", (fecha,)
+                ).fetchone()[0]
+            )
+            if filas_sql != len(df):
+                raise AssertionError(
+                    f"Conciliacion RUTAS_HIST fallida {fecha}: origen={len(df)}, SQLite={filas_sql}."
+                )
+            conn.execute(
+                """
+                INSERT INTO rutas_hist_archivos_control (
+                    Fecha, NombreArchivo, RutaArchivo, Bytes, MTimeNs,
+                    HashSHA256, CantidadFilas, FechaCargaSistema
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(Fecha) DO UPDATE SET
+                    NombreArchivo=excluded.NombreArchivo,
+                    RutaArchivo=excluded.RutaArchivo,
+                    Bytes=excluded.Bytes,
+                    MTimeNs=excluded.MTimeNs,
+                    HashSHA256=excluded.HashSHA256,
+                    CantidadFilas=excluded.CantidadFilas,
+                    FechaCargaSistema=excluded.FechaCargaSistema;
+                """,
+                (
+                    fecha,
+                    version["nombre"],
+                    version["ruta"],
+                    version["bytes"],
+                    version["mtime_ns"],
+                    version["hash"],
+                    len(df),
+                    ahora,
+                ),
+            )
+            logger.info(
+                "[RUTAS_HIST] Conciliacion aprobada %s | eliminadas=%d | insertadas=%d.",
+                fecha,
+                filas_antes[fecha],
+                filas_sql,
+            )
+        diferencias = conn.execute(
+            """
+            SELECT c.Fecha, c.CantidadFilas, COUNT(r.Fecha)
+            FROM rutas_hist_archivos_control c
+            LEFT JOIN rutas_hist r ON r.Fecha=c.Fecha
+            GROUP BY c.Fecha, c.CantidadFilas
+            HAVING c.CantidadFilas <> COUNT(r.Fecha);
+            """
+        ).fetchall()
+        if diferencias:
+            raise AssertionError(
+                "Conciliacion global RUTAS_HIST fallida. "
+                f"Primeras diferencias={diferencias[:10]}."
+            )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        logger.exception(
+            "[RUTAS_HIST] Error; se ejecuto ROLLBACK de todas las fechas pendientes."
+        )
+        raise
+    insertadas = int(sum(len(item[0]) for item in preparados.values()))
+    eliminadas = int(sum(filas_antes.values()))
+    total = int(conn.execute("SELECT COUNT(*) FROM rutas_hist;").fetchone()[0])
+    resultado = {
+        "modo": "ACTUALIZACION_AUTOMATICA",
+        "archivos": len(archivos),
+        "fechas": sorted(preparados),
+        "filas_insertadas": insertadas,
+        "filas_eliminadas": eliminadas,
+        "total_final": total,
+        "ausentes": ausentes,
+    }
+    logger.info(
+        "[RUTAS_HIST] FINALIZADA | fechas=%d | eliminadas=%d | insertadas=%d | "
+        "total=%d | duracion=%.2f s.",
+        len(preparados),
+        eliminadas,
+        insertadas,
+        total,
+        time.perf_counter() - t0,
+    )
+    return resultado
+
+
 def cargar_vta_desde_directorio(ruta_directorio: str) -> pd.DataFrame:
     """
     Carga y consolida verticalmente las transacciones particionadas de ventas desde el directorio Gescom.
@@ -3542,11 +3949,29 @@ def sincronizar_chkin_incremental(conn, archivo) -> dict:
 
 
 def inicializar_bd_desde_excel(archivos_dict):
-    """Lee los archivos interpretando fechas y estructurando tablas con soporte multi-solapa para Altas."""
+    """Lee fuentes operativas y sincroniza RUTAS_HIST desde data/RUTAS."""
     conn = obtener_conexion()
     try:
+        if os.path.isdir(RUTAS_HIST_DIRECTORIO):
+            resultado_rutas_hist = sincronizar_rutas_hist_incremental(
+                conn, RUTAS_HIST_DIRECTORIO
+            )
+            logger.info(
+                f"[RUTAS_HIST] Resultado de sincronizacion: {resultado_rutas_hist}"
+            )
+        else:
+            logger.warning(
+                f"[RUTAS_HIST] Directorio no encontrado: {RUTAS_HIST_DIRECTORIO}. "
+                "La tabla rutas_hist no fue modificada."
+            )
         for nombre_tabla, archivo in archivos_dict.items():
             nombre_tabla_normalizado = str(nombre_tabla).strip().lower()
+            if nombre_tabla_normalizado == "rutas":
+                logger.info(
+                    "RECARGAR BASES: fuente legacy 'rutas' omitida. "
+                    "La persistencia vigente se sincroniza desde data/RUTAS hacia rutas_hist."
+                )
+                continue
             if nombre_tabla_normalizado in {
                 "maestro_marcas_cebe",
                 "marcas_cebe",

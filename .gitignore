@@ -2,11 +2,16 @@ __pycache__/
 .venv/
 venv/
 
+# Bases de datos y archivos temporales de SQLite
 data/*.db
+data/*.db-wal
+data/*.db-shm
+
+# Archivos de datos y carpetas pesadas
 data/*.xlsx
 data/*.parquet
 data/VTA/
-
+data/RUTAS/
 Backup/
 logs/*.log
 
@@ -17,3 +22,6 @@ APIs/
 
 # Auditorías locales
 AU.py
+
+# Simulaciones
+project_docs/Simulaciones/
